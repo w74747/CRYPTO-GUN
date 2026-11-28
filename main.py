@@ -2558,22 +2558,26 @@ class TradeMonitor:
     async def _update_trailing(self, state: SlotState, price: float, pnl_pct: float):
         """
         Trailing Stop ديناميكي:
-        - قبل TP1: يبدأ فقط إذا تجاوز السعر نسبة معينة (للحماية من الانخفاض المفاجئ)
-        - بعد TP1: يتبع كل ارتفاع بـ ATR واحد تحت القمة
+        - قبل TP1: يبدأ فقط إذا تجاوز السعر +5% (حماية من انهيار مفاجئ)
+        - بعد TP1: يتبع كل قمة جديدة بمسافة ضيقة (1.5-3%)
+                   SL لا ينزل أبداً تحت نقطة التعادل (entry_price)
         """
         if not state.partial1_done:
-            # قبل TP1: trailing بسيط للحماية من انهيار مفاجئ
-            trigger = 5.0  # لا يبدأ trailing إلا بعد +5%
+            # ─── قبل TP1: trailing بسيط ───
+            trigger = 5.0
             trail_pct = 3.0
             if pnl_pct < trigger:
                 return
             new_trail_sl = state.highest_price * (1 - trail_pct / 100)
         else:
-            # بعد TP1: trailing أضيق يتبع كل قمة جديدة
-            # استخدم ATR لتحديد المسافة (1.5× ATR تحت القمة)
+            # ─── بعد TP1: trailing ضيق يتبع كل قمة جديدة ───
+            # مسافة trailing: ATR-based لكن محدودة بين 1.5% و 3%
             atr_pct = state.atr_pct if state.atr_pct > 0 else 2.0
-            trail_pct = max(1.5, min(4.0, atr_pct * 1.5))
+            trail_pct = max(1.5, min(3.0, atr_pct * 1.0))
             new_trail_sl = state.highest_price * (1 - trail_pct / 100)
+            # ✅ ضمان: SL لا ينزل أبداً تحت نقطة التعادل بعد TP1
+            breakeven = state.entry_price * 1.001
+            new_trail_sl = max(new_trail_sl, breakeven)
 
         if new_trail_sl > state.trailing_sl:
             self.slots.update(state.symbol, trailing_sl=new_trail_sl)
@@ -2634,10 +2638,27 @@ class TradeMonitor:
         if state.db_trade_id:
             self.db.close_trade(state.db_trade_id, price, qty, reason, pnl_usd, pnl_pct)
         self.slots.release(state.symbol)
-        emoji = "🎯" if pnl_pct > 0 else "🛑"
+
+        # ── صياغة الإشعار حسب السبب والنتيجة ──
+        if state.partial1_done:
+            # أُغلق بعد TP1 → دائماً ربح (trailing حمى نقطة التعادل)
+            emoji = "🏁"
+            title = "Trailing Stop — إغلاق نهائي"
+            partial_note = f"\n✅ TP1 سبق: 50% بيعت بربح مؤمَّن\n🔄 الـ 50% الباقية أُغلقت الآن"
+        elif pnl_pct > 0:
+            emoji = "🎯"
+            title = "TP"
+            partial_note = ""
+        else:
+            emoji = "🛑"
+            title = "SL"
+            partial_note = ""
+
         await tg_send(self.cfg.telegram_token, self.cfg.telegram_chat_id,
-            f"{emoji} <b>{'TP' if pnl_pct>0 else 'SL'} — {state.symbol}</b>\n"
-            f"{pnl_pct:+.1f}% | ${pnl_usd:+.2f} | سبب: {reason}", "trade_close"
+            f"{emoji} <b>{title} — {state.symbol}</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"💰 PnL: <code>{pnl_pct:+.1f}% | ${pnl_usd:+.2f}</code>"
+            f"{partial_note}", "trade_close"
         )
 
     async def _reconcile(self):
