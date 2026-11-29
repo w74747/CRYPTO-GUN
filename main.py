@@ -2555,65 +2555,51 @@ class TradeMonitor:
 
         # ✅ وصل لـ TP1 → بيع 50% الآن
         qty_tp1 = state.filled_qty * 0.50
-        ok = await asyncio.get_event_loop().run_in_executor(
-            None, self.ex.market_sell, state.symbol, qty_tp1
-        )
-        # ✅ اعتبر البيع ناجحاً إذا لم يُعد "dust" أو False صريح
-        sell_ok = (ok is True) or (ok and ok != "dust")
-        if not sell_ok:
-            # فشل البيع → سجّل partial1_done في الذاكرة فقط لمنع إعادة المحاولة الفورية
-            # لكن لا تحفظ في DB حتى لا نخسر الكمية
-            _log(f"[Monitor] ⚠️ TP1 sell فشل {state.symbol} → سيُعاد في الدورة القادمة")
-            return
-
-        remaining = state.filled_qty * 0.50
-        pnl_usd   = (price - state.entry_price) * qty_tp1
-
-        # رفع SL للباقي إلى نقطة التعادل (entry) لحماية الربح
-        breakeven_sl = state.entry_price * 1.001  # +0.1% فوق الدخول
+        # ✅ نموذج Trailing الموحد: لا بيع عند TP1 — فقط رفع SL للتعادل
+        breakeven_sl = state.entry_price * 1.001
         self.slots.update(state.symbol,
             partial1_done=True,
-            remaining_qty=remaining,
-            sl_price=breakeven_sl,
-            trailing_sl=breakeven_sl
+            remaining_qty=state.filled_qty,  # الكمية كاملة تتابع
+            sl_price=max(state.sl_price, breakeven_sl),
+            trailing_sl=max(state.trailing_sl, breakeven_sl)
         )
-        # ✅ حفظ في DB — يمنع تكرار إشعار TP1 بعد كل restart
         if state.db_trade_id:
-            self.db.update_partial1(state.db_trade_id, remaining, breakeven_sl)
+            self.db.update_partial1(state.db_trade_id, state.filled_qty, breakeven_sl)
 
         _log(f"[Monitor] 🎯 TP1 {state.symbol} +{pnl_pct:.1f}% | "
-             f"بيع 50% | SL→تعادل={breakeven_sl:.6g} | متابعة {remaining:.4f} بـ trailing")
+             f"SL→تعادل={breakeven_sl:.6g} | الكمية كاملة تتابع trailing")
 
         await tg_send(self.cfg.telegram_token, self.cfg.telegram_chat_id,
             f"🎯 <b>TP1 — {state.symbol}</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            f"✅ بيع 50% عند +{pnl_pct:.1f}%\n"
-            f"💰 ربح مؤمَّن: <code>${pnl_usd:.2f}</code>\n"
-            f"🔄 الباقي 50% يتابع بـ Trailing Stop\n"
-            f"🛡 SL جديد → نقطة التعادل", "trade_close"
+            f"✅ وصل +{pnl_pct:.1f}% — SL رُفع للتعادل\n"
+            f"🔄 الكمية كاملة تتابع مع Trailing Stop\n"
+            f"🛡 SL محمي عند نقطة التعادل", "review"
         )
 
     async def _update_trailing(self, state: SlotState, price: float, pnl_pct: float):
         """
-        Trailing Stop ديناميكي:
-        - قبل TP1: يبدأ فقط إذا تجاوز السعر +5% (حماية من انهيار مفاجئ)
-        - بعد TP1: يتبع كل قمة جديدة بمسافة ضيقة (1.5-3%)
-                   SL لا ينزل أبداً تحت نقطة التعادل (entry_price)
+        Trailing Stop ديناميكي — نموذج موحد:
+        - يبدأ من لحظة الدخول (لا انتظار لـ TP1)
+        - مسافة trailing = ATR-based (2-4%) قبل TP1، أضيق (1.5-3%) بعده
+        - عند TP1: SL يرتفع للتعادل فقط بدون بيع → الكمية كاملة تتابع
+        - SL لا ينزل أبداً تحت نقطة التعادل بعد TP1
         """
+        atr_pct = state.atr_pct if state.atr_pct > 0 else 2.0
+
         if not state.partial1_done:
-            # ─── قبل TP1: trailing بسيط ───
-            trigger = 5.0
-            trail_pct = 3.0
-            if pnl_pct < trigger:
+            # ─── قبل TP1: trailing واسع يحمي من انهيار مفاجئ ───
+            # لا يبدأ trailing إلا بعد +1% (تجنب الضوضاء الأولى)
+            if pnl_pct < 1.0:
                 return
+            trail_pct = max(2.0, min(4.0, atr_pct * 1.2))
             new_trail_sl = state.highest_price * (1 - trail_pct / 100)
+            # لا يتجاوز الـ SL الأصلي للأسفل
+            new_trail_sl = max(new_trail_sl, state.sl_price)
         else:
-            # ─── بعد TP1: trailing ضيق يتبع كل قمة جديدة ───
-            # مسافة trailing: ATR-based لكن محدودة بين 1.5% و 3%
-            atr_pct = state.atr_pct if state.atr_pct > 0 else 2.0
+            # ─── بعد TP1: trailing ضيق + SL لا ينزل تحت التعادل ───
             trail_pct = max(1.5, min(3.0, atr_pct * 1.0))
             new_trail_sl = state.highest_price * (1 - trail_pct / 100)
-            # ✅ ضمان: SL لا ينزل أبداً تحت نقطة التعادل بعد TP1
             breakeven = state.entry_price * 1.001
             new_trail_sl = max(new_trail_sl, breakeven)
 
@@ -2627,31 +2613,25 @@ class TradeMonitor:
                      f"(قمة={state.highest_price:.6g} trail={trail_pct:.1f}%)")
 
     async def _on_tp1_filled(self, state: SlotState, price: float):
-        """TP1 عبر limit order على MEXC — نفس منطق _handle_s3_partials"""
+        """TP1 مُحقَّق — رفع SL للتعادل فقط، الكمية كاملة تتابع trailing"""
         pnl_pct = (price - state.entry_price) / state.entry_price * 100
-        qty_tp1 = state.filled_qty * 0.50
-        pnl_usd = (price - state.entry_price) * qty_tp1
-
-        remaining = state.filled_qty * 0.50
         breakeven_sl = state.entry_price * 1.001
         self.slots.update(state.symbol,
             partial1_done=True,
-            remaining_qty=remaining,
-            sl_price=breakeven_sl,
-            trailing_sl=breakeven_sl
+            remaining_qty=state.filled_qty,
+            sl_price=max(state.sl_price, breakeven_sl),
+            trailing_sl=max(state.trailing_sl, breakeven_sl)
         )
-        # ✅ حفظ في DB — يمنع تكرار إشعار TP1 بعد كل restart
         if state.db_trade_id:
-            self.db.update_partial1(state.db_trade_id, remaining, breakeven_sl)
+            self.db.update_partial1(state.db_trade_id, state.filled_qty, breakeven_sl)
 
-        _log(f"[Monitor] 🎯 TP1 filled {state.symbol} +{pnl_pct:.1f}% | trailing يبدأ")
+        _log(f"[Monitor] 🎯 TP1 {state.symbol} +{pnl_pct:.1f}% | SL→تعادل | trailing يتابع")
         await tg_send(self.cfg.telegram_token, self.cfg.telegram_chat_id,
             f"🎯 <b>TP1 — {state.symbol}</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            f"✅ بيع 50% عند +{pnl_pct:.1f}%\n"
-            f"💰 ربح مؤمَّن: <code>${pnl_usd:.2f}</code>\n"
-            f"🔄 الباقي 50% يتابع بـ Trailing Stop\n"
-            f"🛡 SL جديد → نقطة التعادل", "trade_close"
+            f"✅ وصل +{pnl_pct:.1f}% — SL رُفع للتعادل\n"
+            f"🔄 الكمية كاملة تتابع Trailing Stop\n"
+            f"🛡 لا خسارة ممكنة — SL فوق نقطة الدخول", "review"
         )
 
     async def _close_position(self, state: SlotState, price: float, reason: str):
