@@ -242,6 +242,13 @@ class TradeDB:
         updated TIMESTAMPTZ DEFAULT NOW()
     );
     CREATE INDEX IF NOT EXISTS idx_trades_open ON trades(closed_at) WHERE closed_at IS NULL;
+    CREATE TABLE IF NOT EXISTS watchlist (
+        symbol      TEXT PRIMARY KEY,
+        added_at    TIMESTAMPTZ DEFAULT NOW(),
+        score       INT DEFAULT 0,
+        last_check  TIMESTAMPTZ,
+        note        TEXT
+    );
     """
 
     def __init__(self, primary_url: str, fallback_url: str = ""):
@@ -364,6 +371,37 @@ class TradeDB:
         self.execute(
             "UPDATE trades SET partial1_done=TRUE, remaining_qty=%s, sl_price=%s WHERE id=%s",
             (remaining_qty, new_sl, trade_id)
+        )
+
+    # ── Watchlist ──
+    def watchlist_add(self, symbol: str, score: int = 0, note: str = ""):
+        self.execute(
+            """INSERT INTO watchlist (symbol, score, note, added_at)
+               VALUES (%s, %s, %s, NOW())
+               ON CONFLICT (symbol) DO UPDATE
+               SET score=EXCLUDED.score, note=EXCLUDED.note, added_at=NOW()""",
+            (symbol, score, note)
+        )
+
+    def watchlist_remove(self, symbol: str):
+        self.execute("DELETE FROM watchlist WHERE symbol=%s", (symbol,))
+
+    def watchlist_all(self) -> list:
+        rows = self.execute(
+            "SELECT symbol, added_at, score, last_check, note FROM watchlist ORDER BY added_at",
+            fetch=True
+        )
+        return list(rows) if rows else []
+
+    def watchlist_update_check(self, symbol: str):
+        self.execute(
+            "UPDATE watchlist SET last_check=NOW() WHERE symbol=%s", (symbol,)
+        )
+
+    def watchlist_cleanup(self):
+        """حذف العملات التي مضى عليها أكثر من 24 ساعة"""
+        self.execute(
+            "DELETE FROM watchlist WHERE added_at < NOW() - INTERVAL '24 hours'"
         )
 
     def get_open_trades(self) -> list:
@@ -3066,10 +3104,29 @@ class TelegramCommandHandler:
         elif cmd == "/slots":
             await self._cmd_slots(session, chat_id)
 
+        elif cmd == "/watch" and args:
+            sym_input = args[0].upper().replace("-", "/")
+            if "/" not in sym_input:
+                sym_input = f"{sym_input}/USDT"
+            await self._cmd_watch(session, chat_id, sym_input)
+
+        elif cmd == "/unwatch" and args:
+            sym_input = args[0].upper().replace("-", "/")
+            if "/" not in sym_input:
+                sym_input = f"{sym_input}/USDT"
+            self.db.watchlist_remove(sym_input)
+            await self._send(session, chat_id, f"🗑 <b>{sym_input}</b> أُزيلت من قائمة المراقبة.")
+
+        elif cmd == "/watchlist":
+            await self._cmd_watchlist(session, chat_id)
+
         elif cmd == "/help":
             await self._send(session, chat_id,
                 "🤖 <b>أوامر البوت:</b>\n"
                 "/check TLM — فحص عملة من توصية\n"
+                "/watch TLM — أضف للمراقبة (تنبيه عند تحسن الظروف)\n"
+                "/unwatch TLM — أزل من المراقبة\n"
+                "/watchlist — قائمة العملات تحت المراقبة\n"
                 "/status — الرصيد والصفقات المفتوحة\n"
                 "/slots — تفاصيل الصفقات الحالية\n"
                 "/help — هذه القائمة")
@@ -3144,10 +3201,13 @@ class TelegramCommandHandler:
             ob_ok  = ob_ratio >= 0.4
 
             score = sum([has_signal, rsi_ok, vol_ok, ob_ok])
+            base_sym = symbol.replace("/USDT", "")
             if score >= 3:
-                verdict = "🟢 <b>فرصة جيدة</b> — يستحق الدخول"
+                verdict = (f"🟢 <b>فرصة جيدة</b> — يستحق الدخول\n"
+                           f"👁 أضف للمراقبة: /watch {base_sym}")
             elif score == 2:
-                verdict = "🟡 <b>محايد</b> — انتظر تأكيداً إضافياً"
+                verdict = (f"🟡 <b>محايد</b> — انتظر تأكيداً إضافياً\n"
+                           f"👁 راقبها: /watch {base_sym}")
             else:
                 verdict = "🔴 <b>لا تُوصي</b> — الظروف غير مناسبة الآن"
 
@@ -3174,6 +3234,108 @@ class TelegramCommandHandler:
         except Exception as e:
             _log(f"[TGCmd] /check {symbol}: {e}")
             await self._send(session, chat_id, f"⚠️ خطأ في فحص {symbol}: {str(e)[:100]}")
+
+    async def _cmd_watch(self, session: aiohttp.ClientSession, chat_id: str, symbol: str):
+        """يضيف عملة لقائمة المراقبة"""
+        self.db.watchlist_add(symbol, note="مضافة يدوياً")
+        await self._send(session, chat_id,
+            f"👁 <b>{symbol}</b> أُضيفت لقائمة المراقبة\n"
+            f"سأُرسل تنبيهاً عند تحسن الظروف (RSI + حجم)\n"
+            f"تُحذف تلقائياً بعد 24 ساعة"
+        )
+
+    async def _cmd_watchlist(self, session: aiohttp.ClientSession, chat_id: str):
+        """يعرض قائمة المراقبة"""
+        items = self.db.watchlist_all()
+        if not items:
+            await self._send(session, chat_id, "📭 قائمة المراقبة فارغة.\nاستخدم /watch SYMBOL لإضافة عملة.")
+            return
+        lines = ["👁 <b>قائمة المراقبة:</b>", "━━━━━━━━━━━━━━━━━━━━"]
+        for row in items:
+            sym   = row["symbol"] if isinstance(row, dict) else row[0]
+            added = row["added_at"] if isinstance(row, dict) else row[1]
+            note  = row["note"] if isinstance(row, dict) else row[4]
+            lines.append(f"• <b>{sym}</b> — {note or ''}")
+        lines.append("━━━━━━━━━━━━━━━━━━━━")
+        lines.append(f"المجموع: {len(items)} عملة | /unwatch SYMBOL للإزالة")
+        await self._send(session, chat_id, "\n".join(lines))
+
+    async def watchlist_monitor(self, session: aiohttp.ClientSession):
+        """فحص دوري لعملات قائمة المراقبة كل 15 دقيقة"""
+        while self._running:
+            await asyncio.sleep(900)  # 15 دقيقة
+            try:
+                self.db.watchlist_cleanup()
+                items = self.db.watchlist_all()
+                if not items:
+                    continue
+                for row in items:
+                    sym = row["symbol"] if isinstance(row, dict) else row[0]
+                    try:
+                        await self._watchlist_check_symbol(session, sym)
+                    except Exception as e:
+                        _log(f"[Watchlist] ⚠️ {sym}: {e}")
+            except Exception as e:
+                _log(f"[Watchlist] ⚠️ monitor: {e}")
+
+    async def _watchlist_check_symbol(self, session: aiohttp.ClientSession, symbol: str):
+        """يفحص عملة في القائمة ويُرسل تنبيهاً إذا تحسنت الظروف"""
+        self.db.watchlist_update_check(symbol)
+
+        price    = self.ex.live_price(symbol)
+        if price <= 0:
+            return
+
+        rsi_1h = self.ex.calc_rsi(symbol, "1h")
+        rsi_15 = self.ex.calc_rsi(symbol, "15m")
+
+        # حجم
+        try:
+            ticker   = self.ex.exchange.fetch_ticker(symbol)
+            vol_24h  = float(ticker.get("quoteVolume") or 0)
+            info     = ticker.get("info") or {}
+            vol_1h   = float(info.get("volume", 0) or 0)
+            avg_hourly = vol_24h / 24.0
+            spike    = vol_1h / avg_hourly if avg_hourly > 0 and vol_1h > 0 else 0
+        except Exception:
+            return
+
+        # Order Book
+        ob_ratio = 1.0
+        try:
+            ob = self.ex.exchange.fetch_order_book(symbol, limit=20)
+            bid_vol = sum(q for _, q in ob["bids"])
+            ask_vol = sum(q for _, q in ob["asks"])
+            ob_ratio = bid_vol / ask_vol if ask_vol > 0 else 1.0
+        except Exception:
+            pass
+
+        # تقييم الظروف
+        rsi_ok    = isinstance(rsi_1h, float) and 35 <= rsi_1h <= 65
+        rsi15_ok  = isinstance(rsi_15, float) and rsi_15 < 70  # لم يتشبع قصير المدى
+        vol_ok    = spike >= 1.5
+        ob_ok     = ob_ratio >= 1.2
+
+        score = sum([rsi_ok, rsi15_ok, vol_ok, ob_ok])
+
+        _log(f"[Watchlist] {symbol} RSI1h={rsi_1h} RSI15m={rsi_15} spike×{spike:.1f} OB={ob_ratio:.2f} score={score}")
+
+        if score >= 3:
+            # ✅ الظروف تحسنت — أرسل تنبيهاً
+            rsi_1h_str = f"{rsi_1h:.1f}" if isinstance(rsi_1h, float) else "—"
+            rsi_15_str = f"{rsi_15:.1f}" if isinstance(rsi_15, float) else "—"
+            await self._send(session, self.cfg.telegram_chat_id,
+                f"⚡ <b>تنبيه مراقبة — {symbol}</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"💰 السعر: <code>{price:.6g}</code>\n"
+                f"📐 RSI 1h: <code>{rsi_1h_str}</code> | RSI 15m: <code>{rsi_15_str}</code>\n"
+                f"🌊 Volume Spike: ×{spike:.1f}\n"
+                f"📚 Order Book: {ob_ratio:.2f}\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "✅ الظروف تحسنت — قد تكون فرصة دخول\n"
+                f"استخدم /check {symbol.replace('/USDT','')} للفحص الكامل"
+            )
+            # لا تحذفها تلقائياً — قد ترتفع أكثر
 
     async def _cmd_status(self, session: aiohttp.ClientSession, chat_id: str):
         """يُرسل ملخص الوضع الحالي"""
@@ -3984,8 +4146,9 @@ class Orchestrator:
         _log("[TG] ✅ Bot بدأ — إشعارات الصفقات فقط")
 
         async with aiohttp.ClientSession() as tg_session:
-            monitor_task  = asyncio.create_task(self.monitor.start())
-            tg_cmd_task   = asyncio.create_task(self.tg_cmd.start(tg_session))
+            monitor_task    = asyncio.create_task(self.monitor.start())
+            tg_cmd_task     = asyncio.create_task(self.tg_cmd.start(tg_session))
+            watchlist_task  = asyncio.create_task(self.tg_cmd.watchlist_monitor(tg_session))
             try:
                 await self.scan_loop()
             finally:
@@ -3993,6 +4156,7 @@ class Orchestrator:
                 self.tg_cmd.stop()
                 monitor_task.cancel()
                 tg_cmd_task.cancel()
+                watchlist_task.cancel()
 
 
 # ══════════════════════════════════════════════════════════════
