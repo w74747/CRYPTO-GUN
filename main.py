@@ -3504,19 +3504,42 @@ class TelegramCommandHandler:
             # مقارنة مع فرص البوت
             comparison = self.db.compare_market_vs_bot(today)
 
+            # توقيت التقرير
+            now_muscat = datetime.datetime.utcnow() + datetime.timedelta(hours=4)
+            time_str = now_muscat.strftime("%H:%M")
+            is_morning = 6 <= now_muscat.hour <= 10
+            market_note = "" if is_morning else f" ⏰ (فوري — {time_str} مسقط)"
+
             # بناء الرسالة
             lines = [
                 "📈 <b>تقرير السوق اليومي</b>",
-                f"📅 {today} | الساعة 8:00 صباحاً",
+                f"📅 {today}{market_note}",
                 "━━━━━━━━━━━━━━━━━━━━",
-                "🏆 <b>أفضل 20 عملة ارتفاعاً (24 ساعة)</b>",
+                "🏆 <b>أفضل الأداء خلال 24 ساعة</b>",
                 "",
             ]
+
+            has_real_movers = any(abs(c["change_pct"]) >= 1.0 for c in top20)
+            if not has_real_movers and not is_morning:
+                lines.append("💤 <i>السوق هادئ جداً الآن — البيانات ستكون أوضح صباحاً</i>")
+                lines.append("")
+
             for i, c in enumerate(top20, 1):
                 vol_m = c["volume"] / 1_000_000
+                chg = c["change_pct"]
+                # تنسيق التغيير بشكل واضح
+                if chg >= 0.05:
+                    chg_str = f"+{chg:.2f}%"
+                    arrow = "🟢"
+                elif chg <= -0.05:
+                    chg_str = f"{chg:.2f}%"
+                    arrow = "🔴"
+                else:
+                    chg_str = "~0.0%"
+                    arrow = "⚪"
                 lines.append(
-                    f"{i:2}. <b>{c['symbol']}</b>  "
-                    f"+{c['change_pct']:.1f}%  "
+                    f"{arrow} {i:2}. <b>{c['symbol']}</b>  "
+                    f"<code>{chg_str}</code>  "
                     f"${c['price']:.4g}  "
                     f"[Vol: ${vol_m:.1f}M]"
                 )
@@ -3525,30 +3548,39 @@ class TelegramCommandHandler:
             overlap = comparison.get("overlap", [])
             traded = comparison.get("traded_overlap", [])
             coverage = comparison.get("coverage_pct", 0)
+            bot_seen_count = comparison.get("bot_seen", 0)
 
             lines += [
                 "",
                 "━━━━━━━━━━━━━━━━━━━━",
                 "🤖 <b>أداء البوت مقابل السوق</b>",
-                f"📡 عملات رآها البوت: <code>{comparison.get('bot_seen', 0)}</code>",
-                f"🎯 تقاطع مع أفضل 20: <code>{len(overlap)}/20 ({coverage}%)</code>",
-                f"💰 دخل فعلياً: <code>{len(traded)}</code> من أفضل 20",
             ]
-            if overlap:
-                lines.append(f"✅ رآها: {', '.join(sorted(overlap)[:10])}")
-            # العملات الرابحة التي لم يرَها البوت أبداً
-            top20_base = {c["symbol"] for c in top20}
-            bot_base = {(r["symbol"] if isinstance(r, dict) else r[0]).replace("/USDT","") for r in self.db.get_opportunities_today()}
-            missed_good = top20_base - bot_base
-            if missed_good:
-                lines.append(f"❌ فاتته: {', '.join(sorted(missed_good)[:8])}")
 
-            if coverage >= 50:
-                lines.append("\n✅ <b>الفلاتر جيدة</b> — البوت يرى أكثر من نصف الفرص")
-            elif coverage >= 25:
-                lines.append("\n⚠️ <b>الفلاتر محتاجة مراجعة</b> — يفوته كثير من الفرص")
+            if bot_seen_count == 0:
+                lines.append("ℹ️ البوت لم يُسجّل فرصاً اليوم بعد (يبدأ التسجيل من الآن)")
             else:
-                lines.append("\n🔴 <b>الفلاتر صارمة جداً</b> — يفوته معظم الفرص الحقيقية")
+                lines += [
+                    f"📡 عملات فحصها البوت: <code>{bot_seen_count}</code>",
+                    f"🎯 منها في أفضل 20: <code>{len(overlap)} ({coverage}%)</code>",
+                    f"💰 دخل فعلياً: <code>{len(traded)}</code>",
+                ]
+                if overlap:
+                    lines.append(f"✅ تقاطع: {', '.join(sorted(overlap)[:10])}")
+
+                # العملات الرابحة التي لم يرَها البوت
+                top20_base = {c["symbol"] for c in top20}
+                bot_base = {(r["symbol"] if isinstance(r, dict) else r[0]).replace("/USDT","")
+                            for r in self.db.get_opportunities_today()}
+                missed_good = top20_base - bot_base
+                if missed_good:
+                    lines.append(f"❌ فاتته: {', '.join(sorted(missed_good)[:8])}")
+
+                if coverage >= 50:
+                    lines.append("\n✅ <b>الفلاتر جيدة</b> — البوت يرى أكثر من نصف الفرص")
+                elif coverage >= 25:
+                    lines.append("\n⚠️ <b>الفلاتر محتاجة مراجعة</b>")
+                else:
+                    lines.append("\n🔴 <b>الفلاتر صارمة جداً</b> — راجعها")
 
             await self._send(
                 session, self.cfg.telegram_chat_id,
@@ -3838,6 +3870,23 @@ class Orchestrator:
                 return
 
             signal["signal_source"] = signal_source
+
+            # ── تسجيل الفرصة في DB (لتقرير المقارنة اليومي) ──
+            try:
+                self.db.save_opportunity(
+                    symbol=symbol,
+                    strategy=signal.get("strategy", "unknown"),
+                    signal_source=signal_source,
+                    score=int(signal.get("score", 0)),
+                    rsi_15m=float(signal.get("rsi_15m") or 0),
+                    rsi_1h=float(signal.get("rsi_1h") or 0),
+                    vol_ratio=float(signal.get("vol_ratio") or 0),
+                    price=float(signal.get("price") or 0),
+                    was_traded=False,  # يُحدَّث عند الدخول الفعلي
+                    skip_reason=""     # يُحدَّث إذا رُفضت
+                )
+            except Exception:
+                pass  # لا نوقف التداول بسبب DB logging
 
             # فلتر الحجم — SAFE_COINS تتجاوز هذا الفلتر (حجمها دائماً كافٍ)
             _SAFE_SET2 = {s.replace("/USDT","") for s in self.ex.SAFE_COINS}
