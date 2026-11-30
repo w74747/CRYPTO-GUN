@@ -3403,35 +3403,55 @@ class TelegramCommandHandler:
 
     def _fetch_mexc_top_gainers(self) -> list:
         """
-        يجلب أفضل 20 رابح من MEXC عبر endpoint خفيف.
+        يجلب أفضل 20 رابح من السوق.
+        يجرب Binance أولاً (بيانات كاملة + بدون حجب)
+        ثم MEXC كـ fallback.
         يعمل في executor thread (sync).
-        يجرب MEXC أولاً، ثم CoinGecko كـ fallback.
         """
         import urllib.request, json as _json2
 
-        # محاولة 1: MEXC public endpoint
+        data = None
+
+        # محاولة 1: Binance public API (أشمل + أسرع + بدون حجب جغرافي)
         try:
-            url = "https://api.mexc.com/api/v3/ticker/24hr"
+            url = "https://api.binance.com/api/v3/ticker/24hr"
             req = urllib.request.Request(url, headers={"User-Agent": "python-bot/1.0"})
             with urllib.request.urlopen(req, timeout=20) as resp:
                 data = _json2.loads(resp.read())
-            _log(f"[DailyReport] MEXC API: جلب {len(data)} زوج")
+            _log(f"[DailyReport] Binance API: جلب {len(data)} زوج")
         except Exception as e1:
-            _log(f"[DailyReport] MEXC فشل ({e1}), جرب ccxt...")
-            # محاولة 2: ccxt مع تحديد عدد محدود من الأزواج
-            top_syms = [
-                "BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT","XRPUSDT",
-                "DOGEUSDT","ADAUSDT","AVAXUSDT","DOTUSDT","MATICUSDT",
-                "WIFUSDT","BONKUSDT","SHIBUSDT","PEPEUSDT","FLOKIUSDT",
-                "LINKUSDT","LTCUSDT","BCHUSDT","UNIUSDT","AAVEUSDT",
-                "TRXUSDT","NEARUSDT","OPUSDT","ARBUSDT","APTUSDT",
-                "SUIUSDT","SEIUSDT","TIAUSDT","INJUSDT","RUNEUSDT",
-            ]
-            url2 = f"https://api.mexc.com/api/v3/ticker/24hr?symbols={_json2.dumps(top_syms)}"
-            req2 = urllib.request.Request(url2, headers={"User-Agent": "python-bot/1.0"})
-            with urllib.request.urlopen(req2, timeout=20) as resp2:
-                data = _json2.loads(resp2.read())
-            _log(f"[DailyReport] MEXC API (محدود): جلب {len(data)} زوج")
+            _log(f"[DailyReport] Binance فشل ({e1})")
+
+        # محاولة 2: MEXC public endpoint
+        if data is None:
+            try:
+                url = "https://api.mexc.com/api/v3/ticker/24hr"
+                req = urllib.request.Request(url, headers={"User-Agent": "python-bot/1.0"})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    data = _json2.loads(resp.read())
+                _log(f"[DailyReport] MEXC API: جلب {len(data)} زوج")
+            except Exception as e2:
+                _log(f"[DailyReport] MEXC فشل ({e2})")
+
+        # محاولة 3: ccxt fetch_tickers لقائمة محدودة
+        if data is None:
+            _log("[DailyReport] جرب ccxt (قائمة محدودة)...")
+            tickers = self.ex.exchange.fetch_tickers([
+                "BTC/USDT","ETH/USDT","SOL/USDT","BNB/USDT","XRP/USDT",
+                "DOGE/USDT","ADA/USDT","AVAX/USDT","DOT/USDT","LINK/USDT",
+                "WIF/USDT","BONK/USDT","SHIB/USDT","PEPE/USDT","SUI/USDT",
+                "NEAR/USDT","OP/USDT","ARB/USDT","INJ/USDT","TRX/USDT",
+            ])
+            # تحويل لنفس صيغة REST
+            data = [{
+                "symbol": sym.replace("/",""),
+                "lastPrice": str(t.get("last") or 0),
+                "priceChangePercent": str(t.get("percentage") or 0),
+                "quoteVolume": str(t.get("quoteVolume") or 0),
+                "highPrice": str(t.get("high") or 0),
+                "lowPrice": str(t.get("low") or 0),
+            } for sym, t in tickers.items()]
+            _log(f"[DailyReport] ccxt: جلب {len(data)} زوج")
 
         pairs = []
         for t in data:
