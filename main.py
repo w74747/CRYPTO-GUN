@@ -26,7 +26,7 @@ MEXC Scalping Bot v5 — Ultra Rocket Edition
 """
 
 from __future__ import annotations
-import asyncio, os, time, json as _json, logging, threading, random
+import asyncio, os, time, json as _json, logging, threading, random, datetime
 from dataclasses import dataclass, field
 from typing import Optional
 import aiohttp, ccxt, pandas as pd, psycopg2, psycopg2.extras
@@ -249,6 +249,36 @@ class TradeDB:
         last_check  TIMESTAMPTZ,
         note        TEXT
     );
+    CREATE TABLE IF NOT EXISTS market_daily_top (
+        id              SERIAL PRIMARY KEY,
+        report_date     DATE NOT NULL,
+        rank            INT NOT NULL,
+        symbol          TEXT NOT NULL,
+        price           DOUBLE PRECISION,
+        change_pct_24h  DOUBLE PRECISION,
+        volume_usd_24h  DOUBLE PRECISION,
+        high_24h        DOUBLE PRECISION,
+        low_24h         DOUBLE PRECISION,
+        market_cap_usd  DOUBLE PRECISION,
+        created_at      TIMESTAMPTZ DEFAULT NOW(),
+        UNIQUE(report_date, symbol)
+    );
+    CREATE TABLE IF NOT EXISTS bot_seen_opportunities (
+        id              SERIAL PRIMARY KEY,
+        seen_at         TIMESTAMPTZ DEFAULT NOW(),
+        symbol          TEXT NOT NULL,
+        strategy        TEXT,
+        signal_source   TEXT,
+        score           INT DEFAULT 0,
+        rsi_15m         DOUBLE PRECISION,
+        rsi_1h          DOUBLE PRECISION,
+        vol_ratio       DOUBLE PRECISION,
+        price_at_signal DOUBLE PRECISION,
+        was_traded      BOOLEAN DEFAULT FALSE,
+        skip_reason     TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_market_top_date ON market_daily_top(report_date);
+    CREATE INDEX IF NOT EXISTS idx_bot_opps_date ON bot_seen_opportunities(seen_at);
     """
 
     def __init__(self, primary_url: str, fallback_url: str = ""):
@@ -404,6 +434,77 @@ class TradeDB:
             "DELETE FROM watchlist WHERE added_at < NOW() - INTERVAL '24 hours'"
         )
 
+    # ── Market Daily Top ──
+    def save_daily_top(self, report_date: str, coins: list):
+        """يحفظ أفضل 20 عملة ليوم معين"""
+        for rank, coin in enumerate(coins[:20], 1):
+            self.execute(
+                """INSERT INTO market_daily_top
+                   (report_date, rank, symbol, price, change_pct_24h, volume_usd_24h,
+                    high_24h, low_24h)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT (report_date, symbol) DO UPDATE
+                   SET rank=EXCLUDED.rank, price=EXCLUDED.price,
+                       change_pct_24h=EXCLUDED.change_pct_24h,
+                       volume_usd_24h=EXCLUDED.volume_usd_24h""",
+                (report_date, rank, coin.get("symbol", ""),
+                 coin.get("price", 0), coin.get("change_pct", 0),
+                 coin.get("volume", 0), coin.get("high", 0), coin.get("low", 0))
+            )
+
+    def get_daily_top(self, report_date: str) -> list:
+        rows = self.execute(
+            "SELECT rank, symbol, change_pct_24h, volume_usd_24h, price FROM market_daily_top "
+            "WHERE report_date=%s ORDER BY rank",
+            (report_date,), fetch=True
+        )
+        return list(rows) if rows else []
+
+    # ── Bot Opportunities ──
+    def save_opportunity(self, symbol: str, strategy: str, signal_source: str,
+                         score: int, rsi_15m: float, rsi_1h: float,
+                         vol_ratio: float, price: float,
+                         was_traded: bool = False, skip_reason: str = ""):
+        self.execute(
+            """INSERT INTO bot_seen_opportunities
+               (symbol, strategy, signal_source, score, rsi_15m, rsi_1h,
+                vol_ratio, price_at_signal, was_traded, skip_reason)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (symbol, strategy, signal_source, score, rsi_15m, rsi_1h,
+             vol_ratio, price, was_traded, skip_reason)
+        )
+
+    def get_opportunities_today(self) -> list:
+        rows = self.execute(
+            """SELECT symbol, strategy, signal_source, score, was_traded, skip_reason,
+                      price_at_signal, seen_at
+               FROM bot_seen_opportunities
+               WHERE seen_at >= NOW() - INTERVAL '24 hours'
+               ORDER BY seen_at DESC""",
+            fetch=True
+        )
+        return list(rows) if rows else []
+
+    def compare_market_vs_bot(self, report_date: str) -> dict:
+        """مقارنة: كم من أفضل 20 عملة في السوق رآها البوت فرصة؟"""
+        top20 = self.get_daily_top(report_date)
+        top20_symbols = {r[1].replace("USDT", "").replace("/", "") for r in top20}
+
+        opps = self.get_opportunities_today()
+        bot_symbols = {r[0].replace("/USDT", "") for r in opps}
+        traded = {r[0].replace("/USDT", "") for r in opps if r[4]}  # was_traded
+
+        overlap = top20_symbols & bot_symbols
+        traded_overlap = top20_symbols & traded
+
+        return {
+            "top20": list(top20_symbols),
+            "bot_seen": len(bot_symbols),
+            "overlap": list(overlap),
+            "traded_overlap": list(traded_overlap),
+            "coverage_pct": round(len(overlap) / max(len(top20_symbols), 1) * 100, 1)
+        }
+
     def get_open_trades(self) -> list:
         rows = self.execute(
             "SELECT * FROM trades WHERE closed_at IS NULL ORDER BY opened_at",
@@ -520,6 +621,9 @@ class SlotManager:
 
     def all(self) -> list[SlotState]:
         return list(self._slots.values())
+
+    def all_symbols(self) -> list[str]:
+        return list(self._slots.keys())
 
     def update(self, symbol: str, **kw):
         s = self._slots.get(symbol)
@@ -3036,11 +3140,18 @@ class TelegramCommandHandler:
         """يبدأ polling الأوامر من Telegram"""
         self._running = True
         _log("[TGCmd] 🤖 بدأ استقبال الأوامر...")
+        poll_count = 0
         while self._running:
             try:
+                poll_count += 1
+                if poll_count % 60 == 0:  # كل 5 دقائق تقريباً
+                    _log(f"[TGCmd] 💓 polling #{poll_count} يعمل")
                 await self._poll(session)
+            except asyncio.CancelledError:
+                _log("[TGCmd] 🛑 إلغاء")
+                break
             except Exception as e:
-                _log(f"[TGCmd] ⚠️ {e}")
+                _log(f"[TGCmd] ⚠️ poll loop: {type(e).__name__}: {e}")
             await asyncio.sleep(5)  # polling كل 5 ثانية
 
     def stop(self):
@@ -3050,22 +3161,30 @@ class TelegramCommandHandler:
         url = self.POLL_URL.format(token=self.cfg.telegram_token)
         params = {"offset": self._offset, "timeout": 4, "limit": 10,
                   "allowed_updates": ["message"]}
-        async with session.get(url, params=params,
-                               timeout=aiohttp.ClientTimeout(total=10)) as r:
-            if r.status != 200:
-                return
-            data = await r.json()
-            updates = data.get("result", [])
-            for upd in updates:
-                self._offset = upd["update_id"] + 1
-                msg = upd.get("message", {})
-                chat_id = str(msg.get("chat", {}).get("id", ""))
-                text    = msg.get("text", "").strip()
-                # فقط من المستخدم المصرّح
-                if chat_id != str(self.cfg.telegram_chat_id):
-                    continue
-                if text:
-                    await self._handle(session, chat_id, text)
+        try:
+            async with session.get(url, params=params,
+                                   timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status != 200:
+                    _log(f"[TGCmd] ⚠️ poll HTTP {r.status}")
+                    return
+                data = await r.json()
+                updates = data.get("result", [])
+                if updates:
+                    _log(f"[TGCmd] 📨 {len(updates)} رسالة جديدة")
+                for upd in updates:
+                    self._offset = upd["update_id"] + 1
+                    msg = upd.get("message", {})
+                    chat_id = str(msg.get("chat", {}).get("id", ""))
+                    text    = msg.get("text", "").strip()
+                    _log(f"[TGCmd] 📩 from={chat_id} text={text!r}")
+                    # فقط من المستخدم المصرّح
+                    if chat_id != str(self.cfg.telegram_chat_id):
+                        _log(f"[TGCmd] ⛔ chat_id غير مصرح: {chat_id}")
+                        continue
+                    if text:
+                        await self._handle(session, chat_id, text)
+        except Exception as e:
+            _log(f"[TGCmd] ❌ poll error: {e}")
 
     async def _handle(self, session: aiohttp.ClientSession, chat_id: str, text: str):
         """يُعالج الأمر ويُرسل الرد"""
@@ -3100,6 +3219,15 @@ class TelegramCommandHandler:
         elif cmd == "/watchlist":
             await self._cmd_watchlist(session, chat_id)
 
+        elif cmd == "/report":
+            _log(f"[TGCmd] 📊 /report طُلب من {chat_id}")
+            await self._send(session, chat_id, "📊 جاري إعداد التقرير اليومي...")
+            try:
+                await asyncio.wait_for(self._send_daily_report(session), timeout=30)
+            except asyncio.TimeoutError:
+                _log("[DailyReport] ❌ timeout بعد 30 ثانية")
+                await self._send(session, chat_id, "❌ انتهت المهلة — تعذّر جلب البيانات")
+
         elif cmd == "/help":
             await self._send(session, chat_id,
                 "🤖 <b>أوامر البوت:</b>\n"
@@ -3107,6 +3235,7 @@ class TelegramCommandHandler:
                 "/watch TLM — أضف للمراقبة (تنبيه عند تحسن الظروف)\n"
                 "/unwatch TLM — أزل من المراقبة\n"
                 "/watchlist — قائمة العملات تحت المراقبة\n"
+                "/report — تقرير يومي فوري (أفضل 20 + مقارنة البوت)\n"
                 "/status — الرصيد والصفقات المفتوحة\n"
                 "/slots — تفاصيل الصفقات الحالية\n"
                 "/help — هذه القائمة")
@@ -3239,6 +3368,162 @@ class TelegramCommandHandler:
         lines.append("━━━━━━━━━━━━━━━━━━━━")
         lines.append(f"المجموع: {len(items)} عملة | /unwatch SYMBOL للإزالة")
         await self._send(session, chat_id, "\n".join(lines))
+
+    async def daily_report_task(self, session: aiohttp.ClientSession):
+        """إرسال تقرير يومي الساعة 8:00 صباحاً (بتوقيت مسقط UTC+4)"""
+        _log("[DailyReport] ✅ مهمة التقرير اليومي بدأت")
+        while self._running:
+            try:
+                now_utc = datetime.datetime.utcnow()
+                # 8:00 صباحاً مسقط = 4:00 صباحاً UTC
+                target_hour = 4  # UTC = مسقط - 4
+                next_run = now_utc.replace(hour=target_hour, minute=0, second=0, microsecond=0)
+                if now_utc >= next_run:
+                    next_run += datetime.timedelta(days=1)
+                wait_secs = (next_run - now_utc).total_seconds()
+                _log(f"[DailyReport] ⏰ التقرير القادم بعد {wait_secs/3600:.1f} ساعة")
+                await asyncio.sleep(wait_secs)
+                if self._running:
+                    await self._send_daily_report(session)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                _log(f"[DailyReport] ⚠️ {e}")
+                await asyncio.sleep(3600)
+
+    def _fetch_mexc_top_gainers(self) -> list:
+        """
+        يجلب أفضل 20 رابح من MEXC عبر endpoint خفيف.
+        يعمل في executor thread (sync).
+        يجرب MEXC أولاً، ثم CoinGecko كـ fallback.
+        """
+        import urllib.request, json as _json2
+
+        # محاولة 1: MEXC public endpoint
+        try:
+            url = "https://api.mexc.com/api/v3/ticker/24hr"
+            req = urllib.request.Request(url, headers={"User-Agent": "python-bot/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = _json2.loads(resp.read())
+            _log(f"[DailyReport] MEXC API: جلب {len(data)} زوج")
+        except Exception as e1:
+            _log(f"[DailyReport] MEXC فشل ({e1}), جرب ccxt...")
+            # محاولة 2: ccxt مع تحديد عدد محدود من الأزواج
+            top_syms = [
+                "BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT","XRPUSDT",
+                "DOGEUSDT","ADAUSDT","AVAXUSDT","DOTUSDT","MATICUSDT",
+                "WIFUSDT","BONKUSDT","SHIBUSDT","PEPEUSDT","FLOKIUSDT",
+                "LINKUSDT","LTCUSDT","BCHUSDT","UNIUSDT","AAVEUSDT",
+                "TRXUSDT","NEARUSDT","OPUSDT","ARBUSDT","APTUSDT",
+                "SUIUSDT","SEIUSDT","TIAUSDT","INJUSDT","RUNEUSDT",
+            ]
+            url2 = f"https://api.mexc.com/api/v3/ticker/24hr?symbols={_json2.dumps(top_syms)}"
+            req2 = urllib.request.Request(url2, headers={"User-Agent": "python-bot/1.0"})
+            with urllib.request.urlopen(req2, timeout=20) as resp2:
+                data = _json2.loads(resp2.read())
+            _log(f"[DailyReport] MEXC API (محدود): جلب {len(data)} زوج")
+
+        pairs = []
+        for t in data:
+            sym = t.get("symbol", "")
+            if not sym.endswith("USDT"):
+                continue
+            try:
+                price  = float(t.get("lastPrice") or 0)
+                chg    = float(t.get("priceChangePercent") or 0)
+                vol    = float(t.get("quoteVolume") or 0)
+                high   = float(t.get("highPrice") or 0)
+                low    = float(t.get("lowPrice") or 0)
+            except (ValueError, TypeError):
+                continue
+            if vol < 500_000 or chg <= 0 or price <= 0:
+                continue
+            base = sym[:-4]  # حذف USDT
+            pairs.append({
+                "symbol": base,
+                "price": price,
+                "change_pct": chg,
+                "volume": vol,
+                "high": high,
+                "low": low,
+            })
+        # أفضل 20 بالتغيير
+        return sorted(pairs, key=lambda x: x["change_pct"], reverse=True)[:20]
+
+    async def _send_daily_report(self, session: aiohttp.ClientSession):
+        """يجلب أفضل 20 رابح من MEXC ويُرسل تقريراً مفصلاً"""
+        _log("[DailyReport] 📊 بدء جلب التقرير اليومي...")
+        try:
+            # جلب بيانات 24h عبر endpoint خفيف (urllib — لا يتأثر بـ Railway proxy)
+            loop = asyncio.get_event_loop()
+            top20 = await asyncio.wait_for(
+                loop.run_in_executor(None, self._fetch_mexc_top_gainers),
+                timeout=25
+            )
+            _log(f"[DailyReport] ✅ جلب {len(top20)} عملة رابحة")
+
+            # حفظ في DB
+            today = datetime.date.today().isoformat()
+            self.db.save_daily_top(today, top20)
+
+            # مقارنة مع فرص البوت
+            comparison = self.db.compare_market_vs_bot(today)
+
+            # بناء الرسالة
+            lines = [
+                "📈 <b>تقرير السوق اليومي</b>",
+                f"📅 {today} | الساعة 8:00 صباحاً",
+                "━━━━━━━━━━━━━━━━━━━━",
+                "🏆 <b>أفضل 20 عملة ارتفاعاً (24 ساعة)</b>",
+                "",
+            ]
+            for i, c in enumerate(top20, 1):
+                vol_m = c["volume"] / 1_000_000
+                lines.append(
+                    f"{i:2}. <b>{c['symbol']}</b>  "
+                    f"+{c['change_pct']:.1f}%  "
+                    f"${c['price']:.4g}  "
+                    f"[Vol: ${vol_m:.1f}M]"
+                )
+
+            # قسم المقارنة
+            overlap = comparison.get("overlap", [])
+            traded = comparison.get("traded_overlap", [])
+            coverage = comparison.get("coverage_pct", 0)
+
+            lines += [
+                "",
+                "━━━━━━━━━━━━━━━━━━━━",
+                "🤖 <b>أداء البوت مقابل السوق</b>",
+                f"📡 عملات رآها البوت: <code>{comparison.get('bot_seen', 0)}</code>",
+                f"🎯 تقاطع مع أفضل 20: <code>{len(overlap)}/20 ({coverage}%)</code>",
+                f"💰 دخل فعلياً: <code>{len(traded)}</code> من أفضل 20",
+            ]
+            if overlap:
+                lines.append(f"✅ رآها: {', '.join(sorted(overlap)[:10])}")
+            # العملات الرابحة التي لم يرَها البوت أبداً
+            top20_base = {c["symbol"] for c in top20}
+            bot_base = {r[0].replace("/USDT","") for r in self.db.get_opportunities_today()}
+            missed_good = top20_base - bot_base
+            if missed_good:
+                lines.append(f"❌ فاتته: {', '.join(sorted(missed_good)[:8])}")
+
+            if coverage >= 50:
+                lines.append("\n✅ <b>الفلاتر جيدة</b> — البوت يرى أكثر من نصف الفرص")
+            elif coverage >= 25:
+                lines.append("\n⚠️ <b>الفلاتر محتاجة مراجعة</b> — يفوته كثير من الفرص")
+            else:
+                lines.append("\n🔴 <b>الفلاتر صارمة جداً</b> — يفوته معظم الفرص الحقيقية")
+
+            await self._send(
+                session, self.cfg.telegram_chat_id,
+                "\n".join(lines)
+            )
+            _log(f"[DailyReport] ✅ أُرسل — top20 coverage={coverage}%")
+
+        except Exception as e:
+            _log(f"[DailyReport] ❌ {e}")
+            import traceback; traceback.print_exc()
 
     async def watchlist_monitor(self, session: aiohttp.ClientSession):
         """فحص دوري لعملات قائمة المراقبة كل 15 دقيقة"""
@@ -4126,9 +4411,13 @@ class Orchestrator:
         _log("[TG] ✅ Bot بدأ — إشعارات الصفقات فقط")
 
         async with aiohttp.ClientSession() as tg_session:
-            monitor_task    = asyncio.create_task(self.monitor.start())
-            tg_cmd_task     = asyncio.create_task(self.tg_cmd.start(tg_session))
-            watchlist_task  = asyncio.create_task(self.tg_cmd.watchlist_monitor(tg_session))
+            monitor_task      = asyncio.create_task(self.monitor.start())
+            tg_cmd_task       = asyncio.create_task(self.tg_cmd.start(tg_session))
+            watchlist_task    = asyncio.create_task(self.tg_cmd.watchlist_monitor(tg_session))
+            daily_report_task = asyncio.create_task(self.tg_cmd.daily_report_task(tg_session))
+            # أعطِ الـ tasks فرصة للبدء قبل scan_loop
+            await asyncio.sleep(2)
+            _log("[Run] ✅ كل المهام بدأت — بدء scan_loop")
             try:
                 await self.scan_loop()
             finally:
@@ -4137,6 +4426,7 @@ class Orchestrator:
                 monitor_task.cancel()
                 tg_cmd_task.cancel()
                 watchlist_task.cancel()
+                daily_report_task.cancel()
 
 
 # ══════════════════════════════════════════════════════════════
