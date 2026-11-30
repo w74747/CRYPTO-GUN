@@ -3446,9 +3446,12 @@ class TelegramCommandHandler:
                 low    = float(t.get("lowPrice") or 0)
             except (ValueError, TypeError):
                 continue
-            if vol < 500_000 or chg <= 0 or price <= 0:
+            # حجم > $1M + ارتفاع > 0.5% + سعر > صفر + ليس stablecoin
+            if vol < 1_000_000 or chg < 0.5 or price <= 0:
                 continue
             base = sym[:-4]  # حذف USDT
+            if base in ("USDC", "USDT", "BUSD", "TUSD", "FDUSD", "DAI", "USD1", "USDP"):
+                continue  # تجاهل stablecoins
             pairs.append({
                 "symbol": base,
                 "price": price,
@@ -3457,8 +3460,30 @@ class TelegramCommandHandler:
                 "high": high,
                 "low": low,
             })
-        # أفضل 20 بالتغيير
-        return sorted(pairs, key=lambda x: x["change_pct"], reverse=True)[:20]
+        # أفضل 20 بالتغيير — إذا لم يكفِ نعيد بدون حد أدنى للارتفاع
+        top = sorted(pairs, key=lambda x: x["change_pct"], reverse=True)[:20]
+        if len(top) < 5:
+            # السوق هادئ — أُعيد بدون حد أدنى للتغيير
+            pairs2 = []
+            for t2 in data:
+                sym2 = t2.get("symbol", "")
+                if not sym2.endswith("USDT"):
+                    continue
+                base2 = sym2[:-4]
+                if base2 in ("USDC", "USDT", "BUSD", "TUSD", "FDUSD", "DAI", "USD1", "USDP"):
+                    continue
+                try:
+                    p2 = float(t2.get("lastPrice") or 0)
+                    c2 = float(t2.get("priceChangePercent") or 0)
+                    v2 = float(t2.get("quoteVolume") or 0)
+                    h2 = float(t2.get("highPrice") or 0)
+                    l2 = float(t2.get("lowPrice") or 0)
+                except: continue
+                if v2 < 1_000_000 or p2 <= 0: continue
+                pairs2.append({"symbol": base2, "price": p2, "change_pct": c2,
+                               "volume": v2, "high": h2, "low": l2})
+            top = sorted(pairs2, key=lambda x: x["change_pct"], reverse=True)[:20]
+        return top
 
     async def _send_daily_report(self, session: aiohttp.ClientSession):
         """يجلب أفضل 20 رابح من MEXC ويُرسل تقريراً مفصلاً"""
