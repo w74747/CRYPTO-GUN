@@ -488,11 +488,21 @@ class TradeDB:
     def compare_market_vs_bot(self, report_date: str) -> dict:
         """مقارنة: كم من أفضل 20 عملة في السوق رآها البوت فرصة؟"""
         top20 = self.get_daily_top(report_date)
-        top20_symbols = {r[1].replace("USDT", "").replace("/", "") for r in top20}
+        # يتعامل مع dict أو tuple
+        def _sym_top(r):
+            if isinstance(r, dict):
+                return r.get("symbol", "").replace("USDT", "").replace("/", "")
+            return r[1].replace("USDT", "").replace("/", "")
+        top20_symbols = {_sym_top(r) for r in top20}
 
         opps = self.get_opportunities_today()
-        bot_symbols = {r[0].replace("/USDT", "") for r in opps}
-        traded = {r[0].replace("/USDT", "") for r in opps if r[4]}  # was_traded
+        def _sym_opp(r):
+            sym = r["symbol"] if isinstance(r, dict) else r[0]
+            return sym.replace("/USDT", "")
+        def _traded(r):
+            return r["was_traded"] if isinstance(r, dict) else r[4]
+        bot_symbols = {_sym_opp(r) for r in opps}
+        traded = {_sym_opp(r) for r in opps if _traded(r)}  # was_traded
 
         overlap = top20_symbols & bot_symbols
         traded_overlap = top20_symbols & traded
@@ -3503,7 +3513,7 @@ class TelegramCommandHandler:
                 lines.append(f"✅ رآها: {', '.join(sorted(overlap)[:10])}")
             # العملات الرابحة التي لم يرَها البوت أبداً
             top20_base = {c["symbol"] for c in top20}
-            bot_base = {r[0].replace("/USDT","") for r in self.db.get_opportunities_today()}
+            bot_base = {(r["symbol"] if isinstance(r, dict) else r[0]).replace("/USDT","") for r in self.db.get_opportunities_today()}
             missed_good = top20_base - bot_base
             if missed_good:
                 lines.append(f"❌ فاتته: {', '.join(sorted(missed_good)[:8])}")
