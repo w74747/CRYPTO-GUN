@@ -708,6 +708,11 @@ class Executor:
 
     def place_limit_sell(self, symbol: str, qty: float, price: float) -> Optional[str]:
         try:
+            # ── فحص الحد الأدنى لـ MEXC: 2 USDT ──
+            if price > 0 and qty * price < 2.0:
+                _log(f"[Executor] place_limit_sell {symbol}: قيمة ${qty*price:.4f} < $2 — تخطي (أقل من الحد)")
+                return None
+
             # جلب الرصيد الفعلي من الحساب لتجنب Oversold (30005)
             base = symbol.replace("/USDT", "")
             try:
@@ -717,7 +722,11 @@ class Executor:
                 if actual_free > 0:
                     # استخدم الأقل بين qty والرصيد الفعلي، مع هامش 0.5%
                     safe_qty = min(qty, actual_free) * 0.995
-                    _log(f"[Executor] place_limit_sell {symbol}: qty={qty:.6f} actual={actual_free:.6f} safe={safe_qty:.6f}")
+                    val_check = safe_qty * price
+                    if val_check < 2.0:
+                        _log(f"[Executor] place_limit_sell {symbol}: safe_qty=${val_check:.4f} < $2 بعد تعديل الرصيد — تخطي")
+                        return None
+                    _log(f"[Executor] place_limit_sell {symbol}: qty={qty:.6f} actual={actual_free:.6f} safe={safe_qty:.6f} val=${val_check:.2f}")
                     qty = safe_qty
             except Exception as be:
                 _log(f"[Executor] fetch_balance for sell: {be} — using qty*0.99")
@@ -727,9 +736,13 @@ class Executor:
             if prec_qty <= 0:
                 _log(f"[Executor] place_limit_sell {symbol}: prec_qty=0, skip")
                 return None
+            # فحص أخير بعد التقريب
+            if prec_qty * price < 2.0:
+                _log(f"[Executor] place_limit_sell {symbol}: بعد التقريب ${prec_qty*price:.4f} < $2 — تخطي")
+                return None
             order = self.exchange.create_limit_sell_order(symbol, prec_qty, price)
             oid = str(order.get("id", ""))
-            _log(f"[Executor] ✅ TP1 order placed {symbol} qty={prec_qty} @ {price:.6g} id={oid}")
+            _log(f"[Executor] ✅ TP1 order placed {symbol} qty={prec_qty} @ {price:.6g} val=${prec_qty*price:.2f} id={oid}")
             return oid
         except Exception as e:
             _log(f"[Executor] place_limit_sell {symbol}: {e}")
@@ -876,6 +889,63 @@ class Executor:
         except Exception as e:
             _log(f"[TopGainers] ❌ {e}")
             return list(self.SAFE_COINS)
+
+    def fetch_binance_top_gainers(self, min_pct: float = 5.0, min_vol_usd: float = 2_000_000, count: int = 30) -> list[dict]:
+        """
+        يجلب أفضل الرابحين من Binance API (بيانات كاملة بدون حجب جغرافي).
+        يُعيد قائمة عملات مرتبة حسب % الارتفاع مع فلتر الحجم.
+        يتحقق من توفر العملة على MEXC قبل الإضافة.
+        """
+        import urllib.request as _ureq, json as _j
+        try:
+            url = "https://api.binance.com/api/v3/ticker/24hr"
+            req = _ureq.Request(url, headers={"User-Agent": "python-bot/1.0"})
+            with _ureq.urlopen(req, timeout=20) as resp:
+                data = _j.loads(resp.read())
+            _log(f"[S5] Binance API: {len(data)} زوج")
+        except Exception as e1:
+            _log(f"[S5] Binance فشل ({e1}) — تخطي S5")
+            return []
+
+        # فلتر stablecoins
+        STABLES = {"USDC","USDT","BUSD","TUSD","FDUSD","DAI","USD1","USDP","USDS"}
+        # جلب الأسواق المتاحة على MEXC مرة واحدة
+        try:
+            mexc_markets = set(self.exchange.markets.keys())
+        except Exception:
+            mexc_markets = set()
+
+        results = []
+        for t in data:
+            sym = t.get("symbol", "")
+            if not sym.endswith("USDT"):
+                continue
+            base = sym[:-4]
+            if base in STABLES:
+                continue
+            # تحقق من توفر العملة على MEXC
+            mexc_sym = f"{base}/USDT"
+            if mexc_markets and mexc_sym not in mexc_markets:
+                continue
+            if base in self._geo_blocked:
+                continue
+            try:
+                chg = float(t.get("priceChangePercent") or 0)
+                vol = float(t.get("quoteVolume") or 0)
+                price = float(t.get("lastPrice") or 0)
+            except (ValueError, TypeError):
+                continue
+            if chg < min_pct or vol < min_vol_usd or price <= 0:
+                continue
+            results.append({"symbol": mexc_sym, "change_pct": chg, "volume_usd": vol, "price": price})
+
+        results.sort(key=lambda x: x["change_pct"], reverse=True)
+        top = results[:count]
+        if top:
+            _log(f"[S5] 🏆 {len(top)} رابح على Binance+MEXC — أعلاها: {top[0]['symbol']} +{top[0]['change_pct']:.1f}%")
+        else:
+            _log(f"[S5] ⚠️ لا رابح بمعايير S5 الآن (min={min_pct}%, vol>${min_vol_usd/1e6:.0f}M)")
+        return top
 
     def fetch_volume_anomalies(self, spike_ratio: float = 3.0) -> list[str]:
         """
@@ -2166,6 +2236,56 @@ class StrategyEngine:
             }
         except Exception as e:
             _log(f"[S4] ⚠️ {symbol}: {e}")
+            return None
+
+    def check_s5(self, symbol: str, change_pct: float = 0.0) -> Optional[dict]:
+        """
+        S5 — Top Gainers Momentum (من Binance):
+        العملة ارتفعت 5%+ خلال 24h مع حجم قوي.
+        فلاتر مخففة: نقبل RSI حتى 75 (الزخم لا يزال قوياً).
+        نتحقق فقط من: عدم التشبع الشديد + الحجم + عدم الارتداد.
+        """
+        try:
+            df15 = self.ex.fetch_ohlcv(symbol, "15m", limit=30)
+            if df15 is None or len(df15) < 10:
+                return None
+
+            price = float(df15["close"].iloc[-1])
+            if price <= 0:
+                return None
+
+            rsi = calc_rsi(df15["close"])
+
+            # S5: نقبل RSI حتى 78 (momentum قوي، لكن ليس متشبعاً شديداً)
+            if rsi > 78:
+                _log(f"[S5] {symbol} RSI={rsi:.0f} متشبع جداً — تخطي")
+                return None
+
+            # تحقق من أن السعر لا يزال يرتفع (ليس في ارتداد)
+            last3_closes = df15["close"].iloc[-3:].values
+            if last3_closes[-1] < last3_closes[0]:
+                _log(f"[S5] {symbol} سعر منخفض آخر 3 شموع — ارتداد، تخطي")
+                return None
+
+            # حجم كافٍ في آخر شمعة
+            vol_now = float(df15["vol"].iloc[-1])
+            vol_avg = float(df15["vol"].iloc[-10:-1].mean()) if len(df15) >= 10 else 0
+            vol_ratio = vol_now / vol_avg if vol_avg > 0 else 1.0
+
+            _log(f"[S5🚀] {symbol} +{change_pct:.1f}%/24h RSI={rsi:.0f} vol×{vol_ratio:.1f} — إشارة!")
+            return {
+                "strategy": "S5",
+                "rsi": rsi,
+                "rsi_15m": rsi,
+                "rsi_1h": rsi,
+                "gain_pct": change_pct,
+                "vol_ratio": vol_ratio,
+                "price": price,
+                "trigger": "top_gainer_momentum",
+                "score": 70,
+            }
+        except Exception as e:
+            _log(f"[S5] ⚠️ {symbol}: {e}")
             return None
 
     # ─── New Listing Strategy ─────────────────────────────────
@@ -3871,20 +3991,37 @@ class Orchestrator:
                 # عملة جديدة — استراتيجية خاصة
                 signal = self.strategy.check_new_listing(symbol, self.cfg)
             else:
-                # S4 أولاً (تنبؤي 🔮 — قبل الحركة)، S1 ثانياً (ارتداد)،
-                # S2 ثالثاً (momentum مبكر)، S3 أخيراً (رجعي — بعد الحركة)
-                for checker in [self.strategy.check_s4,
-                                 self.strategy.check_s1,
-                                 self.strategy.check_s2,
-                                 self.strategy.check_s3]:
+                # S5 أولاً إذا جاء من Top Gainers (momentum قوي من Binance)
+                is_s5 = signal_source.startswith("s5_top_gainer")
+                if is_s5:
+                    try:
+                        chg_pct = float(signal_source.split("_")[-1].replace("pct", "")) if "pct" in signal_source else 0.0
+                    except Exception:
+                        chg_pct = 0.0
                     try:
                         signal = await asyncio.get_event_loop().run_in_executor(
-                            None, checker, symbol
+                            None, self.strategy.check_s5, symbol, chg_pct
                         )
-                        if signal:
-                            break
                     except Exception:
-                        continue
+                        signal = None
+                    # إذا رفض S5 → لا نجرب الاستراتيجيات الأخرى (لا نضيع وقتاً)
+                    if not signal:
+                        return
+                else:
+                    # S4 أولاً (تنبؤي 🔮 — قبل الحركة)، S1 ثانياً (ارتداد)،
+                    # S2 ثالثاً (momentum مبكر)، S3 أخيراً (رجعي — بعد الحركة)
+                    for checker in [self.strategy.check_s4,
+                                     self.strategy.check_s1,
+                                     self.strategy.check_s2,
+                                     self.strategy.check_s3]:
+                        try:
+                            signal = await asyncio.get_event_loop().run_in_executor(
+                                None, checker, symbol
+                            )
+                            if signal:
+                                break
+                        except Exception:
+                            continue
 
             if not signal:
                 return
@@ -4390,7 +4527,33 @@ class Orchestrator:
                         except Exception as e:
                             _log(f"[SafeScan] ⚠️ {e}")
 
-                    # 2b. الحصول على العملات المرشّحة مرتّبة
+                    # 2b-S5. Top Gainers Momentum من Binance (كل 15 دقيقة)
+                    now_s5 = time.time()
+                    if not hasattr(self, "_last_s5_scan"):
+                        self._last_s5_scan = 0
+                    if now_s5 - self._last_s5_scan >= 900 and self.slots.can_open("__check__", balance):
+                        self._last_s5_scan = now_s5
+                        try:
+                            _log("[S5] 🔍 فحص Top Gainers من Binance...")
+                            s5_gainers = await asyncio.get_event_loop().run_in_executor(
+                                None, self.ex.fetch_binance_top_gainers,
+                                5.0,       # min_pct: 5% ارتفاع كحد أدنى
+                                2_000_000, # min_vol: $2M حجم يومي
+                                20         # count: أعلى 20 عملة
+                            )
+                            for g in s5_gainers:
+                                if not self.slots.can_open(g["symbol"], balance):
+                                    break
+                                _log(f"[S5] 🚀 {g['symbol']} +{g['change_pct']:.1f}% — فحص إشارة...")
+                                await self._process_symbol(
+                                    session, g["symbol"], capital,
+                                    signal_source=f"s5_top_gainer_{g['change_pct']:.1f}pct",
+                                    free_usdt=balance
+                                )
+                        except Exception as e5:
+                            _log(f"[S5] ⚠️ {e5}")
+
+                    # 2c. الحصول على العملات المرشّحة مرتّبة
                     priority_syms = self.signals.get_priority_symbols()
 
                     if priority_syms:
