@@ -4531,7 +4531,10 @@ class Orchestrator:
                     now_s5 = time.time()
                     if not hasattr(self, "_last_s5_scan"):
                         self._last_s5_scan = 0
-                    if now_s5 - self._last_s5_scan >= 900 and self.slots.can_open("__check__", balance):
+                    _s5_elapsed = now_s5 - self._last_s5_scan
+                    _s5_can = self.slots.can_open("__check__", balance)
+                    _log(f"[S5-Debug] elapsed={_s5_elapsed:.0f}s (need 900) | can_open={_s5_can} | slots={self.slots.used}/{self.cfg.max_slots} | bal={balance:.2f}")
+                    if _s5_elapsed >= 900 and _s5_can:
                         self._last_s5_scan = now_s5
                         try:
                             _log("[S5] 🔍 فحص Top Gainers من Binance...")
