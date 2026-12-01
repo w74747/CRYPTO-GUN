@@ -384,7 +384,7 @@ class TradeDB:
         )
 
     def update_sl(self, trade_id: int, new_sl: float):
-        self.execute("UPDATE trades SET sl_price=%s WHERE id=%s", (new_sl, trade_id))
+        self.execute("UPDATE trades SET sl_price=%s WHERE id=%s", (float(new_sl), trade_id))
 
     def update_tp1_order_id(self, trade_id: int, tp1_order_id: str):
         self.execute("UPDATE trades SET tp1_order_id=%s WHERE id=%s", (tp1_order_id, trade_id))
@@ -393,14 +393,14 @@ class TradeDB:
         """تحديث أهداف SL/TP1 للصفقة (مراجعة AutoHeal)"""
         self.execute(
             "UPDATE trades SET sl_price=%s, tp1_price=%s WHERE id=%s",
-            (sl_price, tp1_price, trade_id)
+            (float(sl_price), float(tp1_price), trade_id)
         )
 
     def update_partial1(self, trade_id: int, remaining_qty: float, new_sl: float):
         """يُسجّل تحقيق TP1 الجزئي في DB — يمنع تكرار الإشعار بعد إعادة التشغيل"""
         self.execute(
             "UPDATE trades SET partial1_done=TRUE, remaining_qty=%s, sl_price=%s WHERE id=%s",
-            (remaining_qty, new_sl, trade_id)
+            (float(remaining_qty), float(new_sl), trade_id)
         )
 
     # ── Watchlist ──
