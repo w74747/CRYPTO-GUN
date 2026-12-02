@@ -713,37 +713,39 @@ class Executor:
                 _log(f"[Executor] place_limit_sell {symbol}: قيمة ${qty*price:.4f} < $2 — تخطي (أقل من الحد)")
                 return None
 
-            # جلب الرصيد الفعلي من الحساب لتجنب Oversold (30005)
-            base = symbol.replace("/USDT", "")
-            try:
-                bal = self.exchange.fetch_balance({"type": "spot"})
-                actual_free = float(bal.get(base, {}).get("free", 0) or
-                                    bal.get("free", {}).get(base, 0))
-                if actual_free > 0:
-                    # استخدم الأقل بين qty والرصيد الفعلي، مع هامش 0.5%
-                    safe_qty = min(qty, actual_free) * 0.995
-                    val_check = safe_qty * price
-                    if val_check < 2.0:
-                        _log(f"[Executor] place_limit_sell {symbol}: safe_qty=${val_check:.4f} < $2 بعد تعديل الرصيد — تخطي")
-                        return None
-                    _log(f"[Executor] place_limit_sell {symbol}: qty={qty:.6f} actual={actual_free:.6f} safe={safe_qty:.6f} val=${val_check:.2f}")
-                    qty = safe_qty
-            except Exception as be:
-                _log(f"[Executor] fetch_balance for sell: {be} — using qty*0.99")
-                qty = qty * 0.99  # fallback: تقليل 1%
-
-            prec_qty = float(self.exchange.amount_to_precision(symbol, qty))
+            # تقريب الكمية لدقة MEXC
+            prec_qty = float(self.exchange.amount_to_precision(symbol, qty * 0.999))
             if prec_qty <= 0:
                 _log(f"[Executor] place_limit_sell {symbol}: prec_qty=0, skip")
                 return None
-            # فحص أخير بعد التقريب
             if prec_qty * price < 2.0:
                 _log(f"[Executor] place_limit_sell {symbol}: بعد التقريب ${prec_qty*price:.4f} < $2 — تخطي")
                 return None
-            order = self.exchange.create_limit_sell_order(symbol, prec_qty, price)
-            oid = str(order.get("id", ""))
-            _log(f"[Executor] ✅ TP1 order placed {symbol} qty={prec_qty} @ {price:.6g} val=${prec_qty*price:.2f} id={oid}")
-            return oid
+
+            try:
+                order = self.exchange.create_limit_sell_order(symbol, prec_qty, price)
+                oid = str(order.get("id", ""))
+                _log(f"[Executor] ✅ TP1 order placed {symbol} qty={prec_qty} @ {price:.6g} val=${prec_qty*price:.2f} id={oid}")
+                return oid
+            except Exception as e1:
+                err = str(e1)
+                # 30005 = Oversold — جرّب الرصيد الفعلي
+                if "30005" in err or "oversold" in err.lower():
+                    _log(f"[Executor] {symbol} Oversold — جلب الرصيد الفعلي")
+                    try:
+                        base = symbol.replace("/USDT", "")
+                        bal = self.exchange.fetch_balance({"type": "spot"})
+                        actual_total = float(bal.get(base, {}).get("free", 0) or 0) + \
+                                       float(bal.get(base, {}).get("used", 0) or 0)
+                        if actual_total * price >= 2.0:
+                            safe_qty = float(self.exchange.amount_to_precision(symbol, actual_total * 0.995))
+                            order2 = self.exchange.create_limit_sell_order(symbol, safe_qty, price)
+                            oid2 = str(order2.get("id", ""))
+                            _log(f"[Executor] ✅ TP1 retry {symbol} qty={safe_qty} @ {price:.6g} val=${safe_qty*price:.2f} id={oid2}")
+                            return oid2
+                    except Exception as e2:
+                        _log(f"[Executor] TP1 retry {symbol}: {e2}")
+                raise e1
         except Exception as e:
             _log(f"[Executor] place_limit_sell {symbol}: {e}")
             return None
