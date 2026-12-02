@@ -3077,6 +3077,18 @@ class AutoHeal:
                 if not tp1_id and tp1_price > 0 and qty > 0:
                     _log(f"[AutoHeal] 🔁 إعادة وضع TP1 لـ {sym} qty={qty:.6f} @ {tp1_price:.6g}")
                     try:
+                        # ألغِ أي أوردرات بيع مفتوحة لهذا الرمز لتحرير الكمية المحجوزة
+                        try:
+                            open_orders = self.ex.exchange.fetch_open_orders(sym)
+                            sell_orders = [o for o in (open_orders or []) if o.get("side") == "sell"]
+                            for so in sell_orders:
+                                soid = str(so.get("id", ""))
+                                if soid:
+                                    self.ex.exchange.cancel_order(soid, sym)
+                                    _log(f"[AutoHeal] 🧹 ألغى أوردر بيع قديم {sym} #{soid[:8]}")
+                        except Exception as co_e:
+                            _log(f"[AutoHeal] cancel_open: {co_e}")
+
                         new_oid = self.ex.place_limit_sell(sym, qty, tp1_price)
                         if new_oid:
                             self.slots.update(sym, tp1_order_id=new_oid)
