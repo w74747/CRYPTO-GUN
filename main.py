@@ -3372,6 +3372,53 @@ class TelegramCommandHandler:
                 _log("[DailyReport] ❌ timeout بعد 30 ثانية")
                 await self._send(session, chat_id, "❌ انتهت المهلة — تعذّر جلب البيانات")
 
+        elif cmd == "/pnl":
+            _log(f"[TGCmd] 💰 /pnl طُلب من {chat_id}")
+            await self._send(session, chat_id, "💰 جاري استخراج سجل الصفقات الكامل...")
+            try:
+                rows = self.db.execute("""
+                    SELECT symbol, entry_price, exit_price, filled_qty as qty,
+                           net_pnl_usd, net_pnl_pct, exit_type,
+                           opened_at, closed_at
+                    FROM trades
+                    WHERE exit_price IS NOT NULL
+                    ORDER BY closed_at DESC
+                    LIMIT 100
+                """, fetch=True) or []
+                if not rows:
+                    await self._send(session, chat_id, "📭 لا توجد صفقات مغلقة حتى الآن.")
+                else:
+                    total_pnl   = sum(float(r.get("net_pnl_usd") or 0) for r in rows)
+                    wins        = [r for r in rows if float(r.get("net_pnl_usd") or 0) > 0]
+                    losses      = [r for r in rows if float(r.get("net_pnl_usd") or 0) < 0]
+                    total_inv   = sum(float(r.get("entry_price") or 0) * float(r.get("qty") or 0) for r in rows)
+                    pnl_pct_tot = (total_pnl / total_inv * 100) if total_inv > 0 else 0
+
+                    lines = [
+                        f"📊 <b>سجل الصفقات الكاملة ({len(rows)} صفقة)</b>\n",
+                        f"💰 إجمالي الربح/الخسارة: <b>${total_pnl:+.2f}</b> ({pnl_pct_tot:+.2f}%)",
+                        f"✅ رابحة: {len(wins)} | ❌ خاسرة: {len(losses)}",
+                        f"🎯 نسبة الفوز: {len(wins)/len(rows)*100:.0f}%\n",
+                        "─" * 28,
+                    ]
+                    for r in rows:
+                        pnl_u = float(r.get("net_pnl_usd") or 0)
+                        pnl_p = float(r.get("net_pnl_pct") or 0)
+                        ico   = "✅" if pnl_u > 0 else ("🛑" if pnl_u < 0 else "⚪")
+                        sym   = r.get("symbol","").replace("/USDT","")
+                        reason = r.get("exit_type","")[:8]
+                        dt = str(r.get("closed_at",""))[:10]
+                        lines.append(f"{ico} <b>{sym}</b> {pnl_u:+.2f}$ ({pnl_p:+.1f}%) [{reason}] {dt}")
+
+                    # إرسل على دفعات (Telegram حد 4096 حرف)
+                    msg = "\n".join(lines)
+                    chunks = [msg[i:i+3800] for i in range(0, len(msg), 3800)]
+                    for chunk in chunks:
+                        await self._send(session, chat_id, chunk)
+            except Exception as e:
+                _log(f"[TGCmd] /pnl error: {e}")
+                await self._send(session, chat_id, f"❌ خطأ: {e}")
+
         elif cmd == "/help":
             await self._send(session, chat_id,
                 "🤖 <b>أوامر البوت:</b>\n"
@@ -3379,6 +3426,7 @@ class TelegramCommandHandler:
                 "/watch TLM — أضف للمراقبة (تنبيه عند تحسن الظروف)\n"
                 "/unwatch TLM — أزل من المراقبة\n"
                 "/watchlist — قائمة العملات تحت المراقبة\n"
+                "/pnl — سجل كل الصفقات مع الأرباح والخسائر 💰\n"
                 "/report — تقرير يومي فوري (أفضل 20 + مقارنة البوت)\n"
                 "/status — الرصيد والصفقات المفتوحة\n"
                 "/slots — تفاصيل الصفقات الحالية\n"
