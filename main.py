@@ -165,6 +165,8 @@ class Config:
         "SNX","DYDX","FUN","WIN","DICE","BET","RLB","NSFW","ADULTS",
         "MANA","SAND","GALA","AXS","SLP","XMR","DASH","ZEC",
         "BULL","BEAR","3L","3S","UP","DOWN",
+        # عملات ذات تقلب عالٍ وخسائر متكررة — محظورة
+        "PNIC","GROK","MONTRA",
     })
     shariah_filter:     bool  = field(default_factory=lambda: os.environ.get("SHARIAH_FILTER_ENABLED", "false").lower() == "true")
 
@@ -909,8 +911,9 @@ class Executor:
             _log(f"[S5] Binance فشل ({e1}) — تخطي S5")
             return []
 
-        # فلتر stablecoins
+        # فلتر stablecoins وعملات محظورة
         STABLES = {"USDC","USDT","BUSD","TUSD","FDUSD","DAI","USD1","USDP","USDS"}
+        BANNED  = {"PNIC","GROK","MONTRA"}  # عملات متقلبة بشكل مفرط أو ذات خسائر متكررة
         # جلب الأسواق المتاحة على MEXC مرة واحدة
         try:
             mexc_markets = set(self.exchange.markets.keys())
@@ -923,7 +926,7 @@ class Executor:
             if not sym.endswith("USDT"):
                 continue
             base = sym[:-4]
-            if base in STABLES:
+            if base in STABLES or base in BANNED:
                 continue
             # تحقق من توفر العملة على MEXC
             mexc_sym = f"{base}/USDT"
@@ -967,6 +970,7 @@ class Executor:
             return []
 
         STABLES = {"USDC","USDT","BUSD","TUSD","FDUSD","DAI","USD1","USDP","USDS"}
+        BANNED  = {"PNIC","GROK","MONTRA"}  # عملات متقلبة بشكل مفرط
         try:
             mexc_markets = set(self.exchange.markets.keys())
         except Exception:
@@ -978,7 +982,7 @@ class Executor:
             if not sym.endswith("USDT"):
                 continue
             base = sym[:-4]
-            if base in STABLES:
+            if base in STABLES or base in BANNED:
                 continue
             mexc_sym = f"{base}/USDT"
             if mexc_markets and mexc_sym not in mexc_markets:
@@ -2319,9 +2323,9 @@ class StrategyEngine:
 
             rsi = calc_rsi(df15["close"])
 
-            # S5: نقبل RSI حتى 78 (momentum قوي، لكن ليس متشبعاً شديداً)
-            if rsi > 78:
-                _log(f"[S5] {symbol} RSI={rsi:.0f} متشبع جداً — تخطي")
+            # S5: نقبل RSI حتى 72 (momentum لكن ليس متشبعاً)
+            if rsi > 72:
+                _log(f"[S5] {symbol} RSI={rsi:.0f} متشبع — تخطي")
                 return None
 
             # تحقق من أن السعر لا يزال يرتفع (ليس في ارتداد)
@@ -2330,10 +2334,13 @@ class StrategyEngine:
                 _log(f"[S5] {symbol} سعر منخفض آخر 3 شموع — ارتداد، تخطي")
                 return None
 
-            # حجم كافٍ في آخر شمعة
+            # حجم كافٍ في آخر شمعة — يجب أن يكون أعلى من المتوسط بمرتين على الأقل
             vol_now = float(df15["vol"].iloc[-1])
             vol_avg = float(df15["vol"].iloc[-10:-1].mean()) if len(df15) >= 10 else 0
             vol_ratio = vol_now / vol_avg if vol_avg > 0 else 1.0
+            if vol_ratio < 1.2:
+                _log(f"[S5] {symbol} حجم ضعيف vol×{vol_ratio:.1f} — تخطي")
+                return None
 
             _log(f"[S5🚀] {symbol} +{change_pct:.1f}%/24h RSI={rsi:.0f} vol×{vol_ratio:.1f} — إشارة!")
             return {
