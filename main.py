@@ -2762,6 +2762,7 @@ class TradeMonitor:
         - يرفع SL إذا تحرّك السعر لصالحنا
         - يُعيد حساب TP1 إذا أصبح بعيداً جداً أو قريباً جداً
         - لا يُخفض SL أبداً
+        - خروج ذكي مبكر: إذا مات الزخم والصفقة في الخسارة بعد ساعتين
         """
         REVIEW_INTERVAL = 900  # 15 دقيقة
         now = time.time()
@@ -2772,6 +2773,49 @@ class TradeMonitor:
         if state.partial1_done:
             self.slots.update(state.symbol, last_target_review=now)
             return
+
+        # ── الخروج الذكي المبكر: زخم ميت + خسارة بعد ساعتين ──
+        time_in_trade = now - state.opened_at
+        pnl_pct_now   = (price - state.entry_price) / state.entry_price * 100 if state.entry_price else 0
+        EARLY_EXIT_MIN_TIME = 7200   # ساعتان على الأقل في الصفقة
+        EARLY_EXIT_LOSS_PCT = -1.5   # السعر أقل من الدخول بـ 1.5%+
+        EARLY_EXIT_RSI_MAX  = 45     # RSI أقل من 45 = زخم ميت تماماً
+
+        if time_in_trade >= EARLY_EXIT_MIN_TIME and pnl_pct_now <= EARLY_EXIT_LOSS_PCT:
+            try:
+                df15 = await asyncio.get_event_loop().run_in_executor(
+                    None, self.ex.fetch_ohlcv, state.symbol, "15m", 20
+                )
+                if df15 is not None and len(df15) >= 10:
+                    rsi_now = calc_rsi(df15["close"])
+                    # تحقق أن السعر لا يرتفع (ليس في بداية انتعاش)
+                    last4 = df15["close"].iloc[-4:].values
+                    price_falling = last4[-1] < last4[0]  # السعر أقل من 4 شموع مضت
+                    if rsi_now <= EARLY_EXIT_RSI_MAX and price_falling:
+                        hrs = time_in_trade / 3600
+                        _log(f"[SmartExit] 🧠 {state.symbol} زخم ميت! "
+                             f"RSI={rsi_now:.0f} pnl={pnl_pct_now:.1f}% "
+                             f"منذ {hrs:.1f}h → خروج مبكر بدل انتظار SL")
+                        # إرسال إشعار Telegram قبل الإغلاق
+                        try:
+                            import urllib.request as _ur, urllib.parse as _up
+                            _msg = (
+                                f"🧠 خروج ذكي مبكر — {state.symbol.replace('/USDT','')}\n"
+                                f"⏱ في الصفقة: {hrs:.1f} ساعة\n"
+                                f"📉 الخسارة الحالية: {pnl_pct_now:.1f}%\n"
+                                f"📊 RSI={rsi_now:.0f} (زخم ميت)\n"
+                                f"💡 الخروج الآن يوفر مقارنةً بانتظار SL"
+                            )
+                            _url = (f"https://api.telegram.org/bot{self.cfg.telegram_token}"
+                                    f"/sendMessage?chat_id={self.cfg.telegram_chat_id}"
+                                    f"&text={_up.quote(_msg)}&parse_mode=HTML")
+                            _ur.urlopen(_url, timeout=5)
+                        except Exception:
+                            pass
+                        await self._close_position(state, price, "smart_exit_dead_momentum")
+                        return
+            except Exception as e:
+                _log(f"[SmartExit] ⚠️ {state.symbol}: {e}")
 
         sym = state.symbol
         old_sl  = state.sl_price
@@ -3012,6 +3056,10 @@ class TradeMonitor:
             emoji = "🏁"
             title = "Trailing Stop — إغلاق نهائي"
             partial_note = f"\n✅ TP1 سبق: 50% بيعت بربح مؤمَّن\n🔄 الـ 50% الباقية أُغلقت الآن"
+        elif reason == "smart_exit_dead_momentum":
+            emoji = "🧠"
+            title = "خروج ذكي — زخم ميت"
+            partial_note = ""
         elif pnl_pct > 0:
             emoji = "🎯"
             title = "TP"
