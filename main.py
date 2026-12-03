@@ -4674,17 +4674,18 @@ class Orchestrator:
                     if slots_possible > 0:
                         _log("[SafeScan] 🛡️ فحص SAFE_COINS أولاً...")
                         try:
-                            # تنظيف cooldown القديمة (أكثر من 30 دقيقة)
+                            # تنظيف cooldown القديمة (أكثر من 4 ساعات للـ SAFE_COINS)
                             now_cd = time.time()
+                            SAFE_COOLDOWN = 14400  # 4 ساعات — منع تكرار WIF وأمثالها
                             self._closed_cooldown = {
                                 s: t for s, t in self._closed_cooldown.items()
-                                if now_cd - t < 1800
+                                if now_cd - t < SAFE_COOLDOWN
                             }
                             # جلب tickers مباشر لـ SAFE_COINS (لا نعتمد على cache)
-                            # تنظيف _session_bought القديمة (أكثر من ساعة)
+                            # تنظيف _session_bought القديمة (أكثر من 4 ساعات)
                             self._session_bought = {
                                 s: t for s, t in self._session_bought.items()
-                                if now_cd - t < 3600
+                                if now_cd - t < SAFE_COOLDOWN
                             }
                             safe_symbols = [s for s in self.ex.SAFE_COINS
                                            if s.replace("/USDT","") not in self.ex._geo_blocked
@@ -4709,8 +4710,10 @@ class Orchestrator:
                                 pct = float(t.get("percentage") or t.get("change") or 0)
                                 vol_usd = float(t.get("quoteVolume") or 0)
                                 price_s = float(t.get("last") or t.get("close") or 0)
-                                _log(f"[SafeScan] {sym}: pct={pct:.2f}% vol=${vol_usd:.0f} price={price_s:.6g}")
-                                if pct > 0.1 and vol_usd > 50000 and price_s > 0:
+                                _log(f"[SafeScan] {sym}: pct={pct:.2f}% vol=${vol_usd/1e6:.1f}M price={price_s:.6g}")
+                                # شروط مشددة: gain >= 1.5% + حجم >= $2M + سعر موجود
+                                # (قبل: 0.1% + $50K → كان يشتري WIF دائماً)
+                                if pct >= 1.5 and vol_usd >= 2_000_000 and price_s > 0:
                                     safe_candidates.append((sym, pct, price_s))
                             safe_candidates.sort(key=lambda x: x[1], reverse=True)
                             if safe_candidates:
