@@ -2305,6 +2305,51 @@ class StrategyEngine:
             _log(f"[S4] ⚠️ {symbol}: {e}")
             return None
 
+    def check_s6_early(self, symbol: str, change_1h: float = 0.0) -> Optional[dict]:
+        """
+        S6 — Early Mover (شموع 5 دقائق):
+        للعملات التي ارتفعت 2%+ في ساعة — نفحص الزخم على 5m بدل 15m.
+        RSI أكثر مرونة (حتى 75) لأننا ندخل مبكراً.
+        """
+        try:
+            df5 = self.ex.fetch_ohlcv(symbol, "5m", limit=30)
+            if df5 is None or len(df5) < 10:
+                return None
+            price = float(df5["close"].iloc[-1])
+            if price <= 0:
+                return None
+            rsi = calc_rsi(df5["close"])
+            if rsi > 75:
+                _log(f"[S6] {symbol} RSI={rsi:.0f} متشبع — تخطي")
+                return None
+            # السعر يرتفع في آخر شمعتين على الأقل
+            last4 = df5["close"].iloc[-4:].values
+            if last4[-1] < last4[-2]:
+                _log(f"[S6] {symbol} ارتداد في آخر شمعة — تخطي")
+                return None
+            vol_now = float(df5["vol"].iloc[-1])
+            vol_avg = float(df5["vol"].iloc[-10:-1].mean()) if len(df5) >= 10 else 0
+            vol_ratio = vol_now / vol_avg if vol_avg > 0 else 1.0
+            # S6 أقل صرامة على الحجم (1.0+) لأن الحركة مبكرة
+            if vol_ratio < 1.0:
+                _log(f"[S6] {symbol} حجم منخفض جداً vol×{vol_ratio:.1f} — تخطي")
+                return None
+            _log(f"[S6🔭] {symbol} +{change_1h:.1f}%/1h RSI={rsi:.0f} vol×{vol_ratio:.1f} — إشارة مبكرة!")
+            return {
+                "strategy": "S6",
+                "rsi": rsi,
+                "rsi_15m": rsi,
+                "rsi_1h": rsi,
+                "gain_pct": change_1h,
+                "vol_ratio": vol_ratio,
+                "price": price,
+                "trigger": "early_mover_1h",
+                "score": 65,
+            }
+        except Exception as e:
+            _log(f"[S6] ⚠️ {symbol}: {e}")
+            return None
+
     def check_s5(self, symbol: str, change_pct: float = 0.0) -> Optional[dict]:
         """
         S5 — Top Gainers Momentum (من Binance):
@@ -4130,14 +4175,17 @@ class Orchestrator:
                     except Exception:
                         chg_pct = 0.0
                     try:
-                        signal = await asyncio.get_event_loop().run_in_executor(
-                            None, self.strategy.check_s5, symbol, chg_pct
-                        )
+                        if is_s6:
+                            # S6 يستخدم check_s6_early (شموع 5m، RSI أكثر مرونة)
+                            signal = await asyncio.get_event_loop().run_in_executor(
+                                None, self.strategy.check_s6_early, symbol, chg_pct
+                            )
+                        else:
+                            signal = await asyncio.get_event_loop().run_in_executor(
+                                None, self.strategy.check_s5, symbol, chg_pct
+                            )
                     except Exception:
                         signal = None
-                    if signal and is_s6:
-                        signal["strategy"] = "S6"
-                        signal["trigger"] = "early_mover_1h"
                     # إذا رفض → لا نجرب الاستراتيجيات الأخرى
                     if not signal:
                         return
