@@ -3671,16 +3671,27 @@ class TelegramCommandHandler:
 
             # 7. حكم نهائي
             has_signal = any("✅" in s for s in sig_results)
-            rsi_ok = isinstance(rsi_1h, float) and 30 <= rsi_1h <= 65
-            vol_ok = "🔥" in vol_note or "🟡" in vol_note
+            rsi_ok = isinstance(rsi_1h, float) and 30 <= rsi_1h <= 68
+            rsi_15m_ok = isinstance(rsi_15, float) and rsi_15 <= 72
+            vol_ok = "🔥" in vol_note or "🟡" in vol_note   # vol_ratio >= 1.2
+            vol_weak = "😴" in vol_note                       # vol_ratio < 1.2
             ob_ok  = ob_ratio >= 0.4
 
-            score = sum([has_signal, rsi_ok, vol_ok, ob_ok])
+            score = sum([has_signal, rsi_ok, ob_ok])  # الحجم شرط إلزامي، لا نقطة
             base_sym = symbol.replace("/USDT", "")
-            if score >= 3:
+
+            # الحجم الضعيف يمنع "فرصة جيدة" مهما كانت النقاط
+            if vol_weak:
+                verdict = (f"🔴 <b>حجم ضعيف جداً (×{vol_note.split('×')[1].split(' ')[0] if '×' in vol_note else '?'})</b>\n"
+                           f"⚠️ لا تدخل — الحجم أقل من المتوسط\n"
+                           f"👁 راقبها حتى يرتفع الحجم: /watch {base_sym}")
+            elif not rsi_15m_ok:
+                verdict = (f"🟡 <b>RSI 15m متشبع ({rsi_15:.0f})</b> — انتظر تراجعاً\n"
+                           f"👁 راقبها: /watch {base_sym}")
+            elif score >= 2 and vol_ok:
                 verdict = (f"🟢 <b>فرصة جيدة</b> — يستحق الدخول\n"
                            f"👁 أضف للمراقبة: /watch {base_sym}")
-            elif score == 2:
+            elif score >= 1:
                 verdict = (f"🟡 <b>محايد</b> — انتظر تأكيداً إضافياً\n"
                            f"👁 راقبها: /watch {base_sym}")
             else:
