@@ -2178,18 +2178,30 @@ class StrategyEngine:
                 price_c  = float(t.get("last") or t.get("close") or 0)
                 vol_usd  = float(t.get("quoteVolume") or 0)
 
-                # شرط D: SAFE_COINS — أي gain إيجابي (>0.5%) بحجم كافٍ
-                if is_safe and gain_24h >= 0.5 and price_c > 0 and vol_usd >= 500000:
-                    _log(f"[S3🛡️] {symbol} SAFE 24H={gain_24h:.1f}% vol=${vol_usd:.0f} — safe fast-track!")
+                # شرط D: SAFE_COINS — gain إيجابي (>0.5%) + حجم كافٍ
+                # نحسب vol_ratio تقريبي من الـ cache إذا أمكن
+                _cached_vol_ratio = 1.0
+                try:
+                    _vols = [float((cached.get(symbol) or {}).get("quoteVolume") or 0)]
+                    # نستخدم حجم spot بدلاً من ratio — نشترط $500K كحد أدنى
+                    # + حجم أعلى من $2M يعني safe بالتأكيد
+                    if vol_usd < 300_000:
+                        _cached_vol_ratio = 0.3  # حجم ضعيف جداً
+                    elif vol_usd < 1_000_000:
+                        _cached_vol_ratio = 0.6  # حجم متوسط
+                except Exception:
+                    pass
+                if is_safe and gain_24h >= 0.5 and price_c > 0 and vol_usd >= 500000 and _cached_vol_ratio >= 0.5:
+                    _log(f"[S3🛡️] {symbol} SAFE 24H={gain_24h:.1f}% vol=${vol_usd/1e6:.1f}M — safe fast-track!")
                     return {"strategy": "S3", "rsi": 50, "gain_pct": gain_24h,
-                            "vol_ratio": 1.0, "price": price_c, "trigger": "SAFE_24H"}
+                            "vol_ratio": _cached_vol_ratio, "price": price_c, "trigger": "SAFE_24H"}
 
-                # شرط C: altcoins — gain >= 10%
+                # شرط C: altcoins — gain >= 10% + حجم لا يقل عن $1M
                 threshold = 10.0
                 if gain_24h >= threshold:
-                    min_vol = self.cfg.min_volume_usd
+                    min_vol = max(self.cfg.min_volume_usd, 1_000_000)  # حد أدنى $1M للـ altcoins
                     if price_c > 0 and vol_usd >= min_vol:
-                        _log(f"[S3🚀] {symbol} 24H={gain_24h:.1f}% vol=${vol_usd:.0f} — fast-track!")
+                        _log(f"[S3🚀] {symbol} 24H={gain_24h:.1f}% vol=${vol_usd/1e6:.1f}M — fast-track!")
                         return {"strategy": "S3", "rsi": 50, "gain_pct": gain_24h,
                                 "vol_ratio": 1.5, "price": price_c, "trigger": "24H"}
         except Exception:
@@ -2212,12 +2224,13 @@ class StrategyEngine:
             return None
 
         # شرط A: ارتفاع سريع في ساعة
-        # للـ SAFE_COINS: عتبة مخففة (1%) لضمان دخول دائم
+        # للـ SAFE_COINS: عتبة مخففة (1%) لكن لا نزال نشترط حجم ≥ 0.5x
         # للـ altcoins: gain >= s3_gain_1h_min مع vol_ratio
         vol_ok_1h   = vol_ratio >= self.cfg.s3_vol_spike
         strong_gain = gain_1h >= (self.cfg.s3_gain_1h_min + 2.0)  # 5%
         gain_min = 1.0 if is_safe else self.cfg.s3_gain_1h_min
-        vol_ok_safe = True if is_safe else (vol_ok_1h or strong_gain)
+        # SAFE_COINS: نقبل حجم أقل (0.5x) لكن ليس ضعيفاً جداً (Vol×0.3 مرفوض)
+        vol_ok_safe = (vol_ratio >= 0.5) if is_safe else (vol_ok_1h or strong_gain)
         if gain_1h >= gain_min and vol_ok_safe:
             _log(f"[S3] ✅ {symbol} 1H gain={gain_1h:.1f}% vol={vol_ratio:.1f}x RSI={rsi:.0f}")
             return {"strategy": "S3", "rsi": rsi, "gain_pct": gain_1h,
