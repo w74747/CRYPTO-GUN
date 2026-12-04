@@ -3443,17 +3443,48 @@ class AutoHeal:
                             except Exception as dbe:
                                 _log(f"[AutoHeal] ⚠️ DUST DB {sym}: {dbe}")
                     else:
-                        # غبار < $1 ولا يمكن بيعه → سجّل في DB كـ DUST مغلقة فوراً
+                        # غبار < $1 ولا يمكن بيعه → محاولة تحويله لـ MX عبر MEXC Convert
+                        converted = False
                         try:
-                            dust_id = self.db.upsert_trade(sym, "DUST", price, qty, val,
-                                                 price * 0.5, price * 2.0, price * 2.5, price * 3.0,
-                                                 ai_verdict="dust_too_small")
-                            if dust_id:
-                                self.db.close_trade(dust_id, price, 0, "dust_too_small", 0, 0)
-                            _log(f"[AutoHeal] 📌 {sym}: غبار (${val:.3f}) < $1 → سُجّل وأُغلق كـ DUST")
-                            actions.append(f"📌 {sym}: غبار (${val:.3f}) → DUST مُغلق في DB")
-                        except Exception as dbe:
-                            _log(f"[AutoHeal] ⚠️ {sym}: غبار (${val:.3f}) < $1 — لا يمكن بيعه (MEXC)")
+                            # MEXC تدعم تحويل الغبار لـ MX عبر API الخاص
+                            # نجرب /api/v3/capital/convert/dust
+                            import urllib.request as _ur2, urllib.parse as _up2
+                            import hmac as _hmac, hashlib as _hs
+                            ts_ms = int(time.time() * 1000)
+                            asset_name = base  # e.g. "SHIB"
+                            params_str = f"asset={asset_name}&timestamp={ts_ms}"
+                            sig = _hmac.new(
+                                self.cfg.mexc_api_secret.encode(),
+                                params_str.encode(), _hs.sha256
+                            ).hexdigest()
+                            convert_url = (
+                                f"https://api.mexc.com/api/v3/capital/convert/dust"
+                                f"?{params_str}&signature={sig}"
+                            )
+                            req = _ur2.Request(convert_url, method="POST")
+                            req.add_header("X-MEXC-APIKEY", self.cfg.mexc_api_key)
+                            req.add_header("Content-Type", "application/x-www-form-urlencoded")
+                            with _ur2.urlopen(req, timeout=8) as resp:
+                                resp_data = _json.loads(resp.read())
+                                if resp_data.get("totalTransferedAmount"):
+                                    mx_got = resp_data.get("totalTransferedAmount", 0)
+                                    _log(f"[AutoHeal] 🔄 {sym}: غبار (${val:.3f}) → تحوّل لـ {mx_got} MX")
+                                    actions.append(f"🔄 {base}: غبار→MX ({mx_got} MX)")
+                                    converted = True
+                        except Exception as conv_e:
+                            _log(f"[AutoHeal] ⚠️ تحويل غبار {base} لـ MX فشل: {conv_e}")
+
+                        if not converted:
+                            try:
+                                dust_id = self.db.upsert_trade(sym, "DUST", price, qty, val,
+                                                     price * 0.5, price * 2.0, price * 2.5, price * 3.0,
+                                                     ai_verdict="dust_too_small")
+                                if dust_id:
+                                    self.db.close_trade(dust_id, price, 0, "dust_too_small", 0, 0)
+                                _log(f"[AutoHeal] 📌 {sym}: غبار (${val:.3f}) < $1 → لا يمكن تحويله، سُجّل DUST")
+                                actions.append(f"📌 {sym}: غبار (${val:.3f}) → DUST في DB")
+                            except Exception as dbe:
+                                _log(f"[AutoHeal] ⚠️ {sym}: غبار (${val:.3f}) < $1 — لا يمكن بيعه (MEXC)")
                     continue
                 if val < cap_per_slot * 0.20:
                     continue
@@ -4137,12 +4168,138 @@ class TelegramCommandHandler:
                 if missed_good:
                     lines.append(f"❌ فاتته: {', '.join(sorted(missed_good)[:8])}")
 
+                # أسباب الرفض لفرص فاتت
+                opps_today = self.db.get_opportunities_today()
+                skip_reasons: dict = {}
+                for r in opps_today:
+                    reason = (r["skip_reason"] if isinstance(r, dict) else r[5]) or ""
+                    src    = (r["signal_source"] if isinstance(r, dict) else r[2]) or "unknown"
+                    if reason:
+                        skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+                if skip_reasons:
+                    top_reasons = sorted(skip_reasons.items(), key=lambda x: -x[1])[:5]
+                    lines.append("\n🔎 <b>أبرز أسباب الرفض اليوم:</b>")
+                    reason_labels = {
+                        "macd": "MACD هابط",
+                        "stoch": "Stoch RSI مشبع",
+                        "bollinger": "Bollinger مشبع",
+                        "vwap": "السعر تحت VWAP",
+                        "ob_ratio": "ضغط بيع قوي",
+                        "ema_cross": "EMA هابط",
+                        "oi_warning": "خطر OI liquidation",
+                        "time_filter": "ساعات ميتة",
+                        "btc_bear": "BTC في موجة هبوط",
+                        "cooldown": "في فترة cooldown",
+                        "ai_reject": "الذكاء الاصطناعي رفضها",
+                        "rsi_overbought": "RSI مشبع شراء",
+                        "vol_low": "حجم ضعيف",
+                        "dust_unsellable": "غبار غير قابل للبيع",
+                    }
+                    for reason, cnt in top_reasons:
+                        label = reason_labels.get(reason, reason)
+                        lines.append(f"  • {label}: {cnt}×")
+
+                # مصادر الإشارات — ما الذي أنتج فرصاً؟
+                src_counts: dict = {}
+                for r in opps_today:
+                    src = (r["signal_source"] if isinstance(r, dict) else r[2]) or "scan"
+                    src_counts[src] = src_counts.get(src, 0) + 1
+                if src_counts:
+                    lines.append("\n📡 <b>مصادر الإشارات اليوم:</b>")
+                    src_labels = {
+                        "top_gainers": "🏆 Top Gainers",
+                        "early_movers": "⚡ Early Movers",
+                        "new_listing": "🆕 Listing جديد",
+                        "volume_spike": "🌊 Volume Spike",
+                        "coingecko": "🌐 CoinGecko Trending",
+                        "scan": "🔍 فحص دوري",
+                        "watchlist": "👁 قائمة مراقبة",
+                        "safe_scan": "🛡 SafeScan",
+                    }
+                    for src, cnt in sorted(src_counts.items(), key=lambda x: -x[1])[:6]:
+                        label = src_labels.get(src, src)
+                        lines.append(f"  • {label}: {cnt} إشارة")
+
                 if coverage >= 50:
                     lines.append("\n✅ <b>الفلاتر جيدة</b> — البوت يرى أكثر من نصف الفرص")
                 elif coverage >= 25:
                     lines.append("\n⚠️ <b>الفلاتر محتاجة مراجعة</b>")
                 else:
                     lines.append("\n🔴 <b>الفلاتر صارمة جداً</b> — راجعها")
+
+            # ── إحصائيات الأداء اليومي ──
+            try:
+                daily_stats = self.db.execute(
+                    """SELECT
+                         COUNT(*) total,
+                         SUM(CASE WHEN net_pnl_usd>0 THEN 1 ELSE 0 END) wins,
+                         COALESCE(SUM(net_pnl_usd),0) pnl,
+                         COALESCE(AVG(CASE WHEN net_pnl_usd>0 THEN net_pnl_pct END),0) avg_win_pct,
+                         COALESCE(AVG(CASE WHEN net_pnl_usd<0 THEN net_pnl_pct END),0) avg_loss_pct,
+                         AVG(EXTRACT(EPOCH FROM (closed_at - opened_at))/3600) avg_hours
+                       FROM trades
+                       WHERE closed_at >= NOW() - INTERVAL '24 hours'
+                         AND close_reason NOT IN ('dust_cleanup','dust_too_small','dust_unsellable')""",
+                    fetch=True
+                )
+                if daily_stats:
+                    ds = dict(daily_stats[0])
+                    total_d = int(ds.get("total") or 0)
+                    wins_d  = int(ds.get("wins") or 0)
+                    pnl_d   = float(ds.get("pnl") or 0)
+                    win_rate_d = round(wins_d / total_d * 100) if total_d else 0
+                    avg_win  = float(ds.get("avg_win_pct") or 0)
+                    avg_loss = float(ds.get("avg_loss_pct") or 0)
+                    avg_hrs  = float(ds.get("avg_hours") or 0)
+                    pnl_emoji = "✅" if pnl_d >= 0 else "❌"
+                    lines += [
+                        "",
+                        "━━━━━━━━━━━━━━━━━━━━",
+                        "📊 <b>أداء اليوم (24 ساعة)</b>",
+                        f"🔢 صفقات مُغلقة: <code>{total_d}</code>  "
+                        f"🏆 فائزة: <code>{wins_d}</code>  "
+                        f"💔 خاسرة: <code>{total_d - wins_d}</code>",
+                        f"🎯 Win Rate: <code>{win_rate_d}%</code>",
+                        f"💰 P&L الكلي: {pnl_emoji} <code>${pnl_d:+.2f}</code>",
+                    ]
+                    if total_d > 0:
+                        lines += [
+                            f"📈 متوسط ربح الصفقة الفائزة: <code>+{avg_win:.1f}%</code>",
+                            f"📉 متوسط خسارة الصفقة الخاسرة: <code>{avg_loss:.1f}%</code>",
+                            f"⏱ متوسط مدة الصفقة: <code>{avg_hrs:.1f} ساعة</code>",
+                        ]
+            except Exception as stats_e:
+                _log(f"[DailyReport] ⚠️ إحصائيات: {stats_e}")
+
+            # ── الصفقات المفتوحة حالياً ──
+            try:
+                open_trades = self.db.get_open_trades()
+                if open_trades:
+                    lines += [
+                        "",
+                        "━━━━━━━━━━━━━━━━━━━━",
+                        f"🔓 <b>صفقات مفتوحة ({len(open_trades)})</b>",
+                    ]
+                    for ot in open_trades[:8]:
+                        ot_d = dict(ot)
+                        sym_s = ot_d.get("symbol","").replace("/USDT","")
+                        entry = float(ot_d.get("entry_price") or 0)
+                        cap   = float(ot_d.get("capital") or 0)
+                        strat = ot_d.get("strategy","?")
+                        opened_ts = ot_d.get("opened_at")
+                        hrs_open = 0.0
+                        if opened_ts:
+                            try:
+                                hrs_open = (datetime.datetime.utcnow().replace(tzinfo=None)
+                                            - opened_ts.replace(tzinfo=None)).total_seconds() / 3600
+                            except Exception:
+                                pass
+                        lines.append(
+                            f"  • <b>{sym_s}</b> [{strat}] ${cap:.0f} "
+                            f"@ ${entry:.4g}  ⏱{hrs_open:.1f}h"
+                        )
+            except Exception as ot_e:
+                _log(f"[DailyReport] ⚠️ open_trades: {ot_e}")
 
             await self._send(
                 session, self.cfg.telegram_chat_id,
@@ -4153,6 +4310,96 @@ class TelegramCommandHandler:
         except Exception as e:
             _log(f"[DailyReport] ❌ {e}")
             import traceback; traceback.print_exc()
+
+    async def open_positions_review_task(self, session: aiohttp.ClientSession):
+        """
+        مراجعة ساعية للصفقات المفتوحة — ترسل تقريراً كل ساعة عبر Telegram
+        يشمل: الربح/الخسارة الحالية، مدة الصفقة، السعر vs Entry، توصية (احتفظ/راقب/خروج)
+        """
+        _log("[PosReview] ✅ مهمة مراجعة الصفقات المفتوحة بدأت")
+        await asyncio.sleep(600)  # انتظر 10 دقائق بعد البدء
+        while self._running:
+            try:
+                await asyncio.sleep(3600)  # كل ساعة
+                open_trades = self.db.get_open_trades()
+                if not open_trades:
+                    continue
+
+                now_utc = datetime.datetime.utcnow()
+                now_muscat = now_utc + datetime.timedelta(hours=4)
+                lines = [
+                    f"🔓 <b>مراجعة الصفقات المفتوحة</b>",
+                    f"⏰ {now_muscat.strftime('%H:%M')} مسقط | {len(open_trades)} صفقة",
+                    "━━━━━━━━━━━━━━━━━━━━",
+                ]
+
+                total_pnl = 0.0
+                for ot in open_trades:
+                    ot_d = dict(ot)
+                    sym     = ot_d.get("symbol", "")
+                    entry   = float(ot_d.get("entry_price") or 0)
+                    cap     = float(ot_d.get("capital") or 0)
+                    strat   = ot_d.get("strategy", "?")
+                    sl      = float(ot_d.get("sl_price") or 0)
+                    tp1     = float(ot_d.get("tp1_price") or 0)
+                    opened_ts = ot_d.get("opened_at")
+                    qty     = float(ot_d.get("filled_qty") or 0)
+
+                    hrs_open = 0.0
+                    if opened_ts:
+                        try:
+                            hrs_open = (now_utc.replace(tzinfo=None)
+                                        - opened_ts.replace(tzinfo=None)).total_seconds() / 3600
+                        except Exception:
+                            pass
+
+                    # جلب السعر الحالي
+                    try:
+                        price_now = await asyncio.get_event_loop().run_in_executor(
+                            None, self.ex.live_price, sym
+                        )
+                    except Exception:
+                        price_now = entry
+
+                    pnl_pct = (price_now - entry) / entry * 100 if entry else 0
+                    pnl_usd = (price_now - entry) * qty if entry and qty else 0
+                    total_pnl += pnl_usd
+
+                    # توصية بسيطة
+                    if pnl_pct >= 8:
+                        rec = "💰 TP قريب!"
+                    elif pnl_pct >= 3:
+                        rec = "✅ جيد"
+                    elif pnl_pct >= -1:
+                        rec = "⏳ راقب"
+                    elif pnl_pct >= -3 and hrs_open > 4:
+                        rec = "⚠️ ضعيف"
+                    elif pnl_pct < -3:
+                        rec = "🔴 قرب SL"
+                    else:
+                        rec = "🔄 انتظر"
+
+                    pnl_sign = "+" if pnl_pct >= 0 else ""
+                    base = sym.replace("/USDT", "")
+                    lines.append(
+                        f"• <b>{base}</b> [{strat}]\n"
+                        f"  ⏱{hrs_open:.1f}h | {pnl_sign}{pnl_pct:.1f}% (${pnl_usd:+.2f})\n"
+                        f"  SL=${sl:.4g} → TP=${tp1:.4g} | {rec}"
+                    )
+
+                pnl_emoji = "✅" if total_pnl >= 0 else "❌"
+                lines += [
+                    "━━━━━━━━━━━━━━━━━━━━",
+                    f"{pnl_emoji} P&L غير محقق: <code>${total_pnl:+.2f}</code>",
+                ]
+
+                await self._send(session, self.cfg.telegram_chat_id, "\n".join(lines))
+                _log(f"[PosReview] ✅ تقرير أُرسل — {len(open_trades)} صفقة | P&L=${total_pnl:+.2f}")
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                _log(f"[PosReview] ⚠️ {e}")
 
     async def watchlist_monitor(self, session: aiohttp.ClientSession):
         """فحص دوري لعملات قائمة المراقبة كل 15 دقيقة"""
@@ -5162,6 +5409,7 @@ class Orchestrator:
             tg_cmd_task       = asyncio.create_task(self.tg_cmd.start(tg_session))
             watchlist_task    = asyncio.create_task(self.tg_cmd.watchlist_monitor(tg_session))
             daily_report_task = asyncio.create_task(self.tg_cmd.daily_report_task(tg_session))
+            pos_review_task   = asyncio.create_task(self.tg_cmd.open_positions_review_task(tg_session))
             # أعطِ الـ tasks فرصة للبدء قبل scan_loop
             await asyncio.sleep(2)
             _log("[Run] ✅ كل المهام بدأت — بدء scan_loop")
@@ -5174,6 +5422,7 @@ class Orchestrator:
                 tg_cmd_task.cancel()
                 watchlist_task.cancel()
                 daily_report_task.cancel()
+                pos_review_task.cancel()
 
 
 # ══════════════════════════════════════════════════════════════
