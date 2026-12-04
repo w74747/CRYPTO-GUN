@@ -3654,12 +3654,13 @@ class TelegramCommandHandler:
     SEND_URL = "https://api.telegram.org/bot{token}/sendMessage"
 
     def __init__(self, cfg: Config, ex: Executor, slots: SlotManager,
-                 db: TradeDB, strategy: "StrategyEngine"):
+                 db: TradeDB, strategy: "StrategyEngine", monitor=None):
         self.cfg      = cfg
         self.ex       = ex
         self.slots    = slots
         self.db       = db
         self.strategy = strategy
+        self.monitor  = monitor   # TradeMonitor — يُضاف بعد الإنشاء إن لزم
         self._offset  = 0
         self._running = False
 
@@ -3729,6 +3730,16 @@ class TelegramCommandHandler:
 
         elif cmd == "/slots":
             await self._cmd_slots(session, chat_id)
+
+        elif cmd == "/close":
+            if args:
+                sym_input = args[0].upper().replace("-", "/")
+                if "/" not in sym_input:
+                    sym_input = f"{sym_input}/USDT"
+                await self._cmd_close(session, chat_id, sym_input)
+            else:
+                await self._send(session, chat_id,
+                    "⚠️ استخدم: /close BNB\nمثال: /close BNB أو /close XEP")
 
         elif cmd == "/watch" and args:
             sym_input = args[0].upper().replace("-", "/")
@@ -3813,6 +3824,7 @@ class TelegramCommandHandler:
                 "/report — تقرير يومي فوري (أفضل 20 + مقارنة البوت)\n"
                 "/status — الرصيد والصفقات المفتوحة\n"
                 "/slots — تفاصيل الصفقات الحالية\n"
+                "/close BNB — إغلاق يدوي لصفقة بالرمز 🔴\n"
                 "/help — هذه القائمة")
 
     async def _cmd_check(self, session: aiohttp.ClientSession, chat_id: str, symbol: str):
@@ -4581,6 +4593,55 @@ class TelegramCommandHandler:
         except Exception as e:
             await self._send(session, chat_id, f"⚠️ {e}")
 
+    async def _cmd_close(self, session: aiohttp.ClientSession, chat_id: str, symbol: str):
+        """إغلاق يدوي لصفقة مفتوحة"""
+        try:
+            # ابحث عن الصفقة في الـ slots
+            state = None
+            for s in self.slots.all():
+                if s.symbol == symbol:
+                    state = s
+                    break
+
+            if state is None:
+                await self._send(session, chat_id,
+                    f"❌ لا توجد صفقة مفتوحة لـ <b>{symbol.replace('/USDT','')}</b>\n"
+                    f"استخدم /slots لرؤية الصفقات الحالية")
+                return
+
+            # جلب السعر الحالي
+            price = self.ex.live_price(symbol)
+            if not price or price <= 0:
+                await self._send(session, chat_id,
+                    f"⚠️ تعذّر جلب سعر <b>{symbol.replace('/USDT','')}</b> — حاول مرة أخرى")
+                return
+
+            pnl_pct = (price - state.entry_price) / state.entry_price * 100 if state.entry_price else 0
+            hrs_open = (time.time() - state.opened_at) / 3600
+
+            await self._send(session, chat_id,
+                f"🔴 <b>إغلاق يدوي: {symbol.replace('/USDT','')}</b>\n"
+                f"⏱ في الصفقة: {hrs_open:.1f} ساعة\n"
+                f"💰 سعر الدخول: <code>{state.entry_price:.6g}</code>\n"
+                f"📌 السعر الحالي: <code>{price:.6g}</code>\n"
+                f"📊 P&L: <code>{pnl_pct:+.2f}%</code>\n"
+                f"⏳ جاري تنفيذ البيع...")
+
+            # تنفيذ الإغلاق عبر TradeMonitor
+            if self.monitor is None:
+                await self._send(session, chat_id, "❌ monitor غير متصل — أعد تشغيل البوت")
+                return
+            await self.monitor._close_position(state, price, "manual_close")
+
+            await self._send(session, chat_id,
+                f"✅ <b>تم إغلاق {symbol.replace('/USDT','')}</b>\n"
+                f"📊 P&L النهائي: <code>{pnl_pct:+.2f}%</code>\n"
+                f"💡 تم تحرير الـ slot للصفقات الجديدة")
+
+        except Exception as e:
+            _log(f"[TGCmd] /close error: {e}")
+            await self._send(session, chat_id, f"❌ خطأ في الإغلاق: {e}")
+
     async def _send(self, session: aiohttp.ClientSession, chat_id: str, text: str):
         """يُرسل رداً مباشراً (بدون queue — استجابة فورية للأوامر)"""
         try:
@@ -4625,10 +4686,11 @@ class Orchestrator:
         self._session_bought: dict[str, float] = {}  # symbol -> timestamp آخر شراء
         self.monitor   = TradeMonitor(cfg, self.ex, self.slots, self.db,
                                       closed_cooldown=self._closed_cooldown)
-        # /check و /status و /slots عبر Telegram
+        # /check و /status و /slots و /close عبر Telegram
         self.tg_cmd    = TelegramCommandHandler(
             cfg, self.ex, self.slots, self.db, self.strategy
         )
+        self.tg_cmd.monitor = self.monitor  # ربط TradeMonitor للأوامر اليدوية
 
     def _calc_capital(self) -> float:
         if self.cfg.capital > 0:
