@@ -4381,10 +4381,28 @@ class TelegramCommandHandler:
 
                     pnl_sign = "+" if pnl_pct >= 0 else ""
                     base = sym.replace("/USDT", "")
+
+                    # تنسيق السعر: أرقام صغيرة جداً تُعرض كاملة بدون scientific notation
+                    def _fmt_price(p: float) -> str:
+                        if p <= 0:
+                            return "0"
+                        if p < 0.0001:
+                            return f"{p:.8f}"
+                        elif p < 0.01:
+                            return f"{p:.6f}"
+                        elif p < 1:
+                            return f"{p:.4f}"
+                        elif p < 100:
+                            return f"{p:.4f}"
+                        else:
+                            return f"{p:.2f}"
+
                     lines.append(
                         f"• <b>{base}</b> [{strat}]\n"
                         f"  ⏱{hrs_open:.1f}h | {pnl_sign}{pnl_pct:.1f}% (${pnl_usd:+.2f})\n"
-                        f"  SL=${sl:.4g} → TP=${tp1:.4g} | {rec}"
+                        f"  🛡 SL: <code>${_fmt_price(sl)}</code>\n"
+                        f"  🎯 TP: <code>${_fmt_price(tp1)}</code>\n"
+                        f"  {rec}"
                     )
 
                 pnl_emoji = "✅" if total_pnl >= 0 else "❌"
