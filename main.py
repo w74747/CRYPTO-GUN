@@ -1197,6 +1197,26 @@ def calc_rsi(closes: pd.Series, period: int = 14) -> float:
 def calc_ema(closes: pd.Series, period: int) -> float:
     return float(closes.ewm(span=period, adjust=False).mean().iloc[-1])
 
+def calc_macd(closes: pd.Series,
+              fast: int = 12, slow: int = 26, signal: int = 9
+              ) -> tuple[float, float, float]:
+    """
+    يحسب MACD ويُعيد (macd_line, signal_line, histogram).
+    histogram > 0  = زخم صاعد ✅
+    histogram < 0  = زخم هابط ❌
+    """
+    if len(closes) < slow + signal:
+        return 0.0, 0.0, 0.0
+    ema_fast   = closes.ewm(span=fast,   adjust=False).mean()
+    ema_slow   = closes.ewm(span=slow,   adjust=False).mean()
+    macd_line  = ema_fast - ema_slow
+    signal_ln  = macd_line.ewm(span=signal, adjust=False).mean()
+    histogram  = macd_line - signal_ln
+    return (float(macd_line.iloc[-1]),
+            float(signal_ln.iloc[-1]),
+            float(histogram.iloc[-1]))
+
+
 def check_ema_cross(df: pd.DataFrame, fast: int = 9, slow: int = 21) -> str:
     """
     يفحص تقاطع EMA:
@@ -2233,6 +2253,10 @@ class StrategyEngine:
         if rsi > self.cfg.s3_rsi_max:
             return None
 
+        # MACD على 1H — فلتر إضافي: نرفض إذا كان الزخم هابطاً بوضوح
+        macd_l3, macd_s3, macd_h3 = calc_macd(df1h["close"])
+        macd_bearish = macd_h3 < 0 and not is_safe  # SAFE_COINS تُعفى من هذا الشرط
+
         # شرط A: ارتفاع سريع في ساعة
         # للـ SAFE_COINS: عتبة مخففة (1%) لكن لا نزال نشترط حجم ≥ 0.5x
         # للـ altcoins: gain >= s3_gain_1h_min مع vol_ratio
@@ -2242,7 +2266,10 @@ class StrategyEngine:
         # SAFE_COINS: نقبل حجم أقل (0.5x) لكن ليس ضعيفاً جداً (Vol×0.3 مرفوض)
         vol_ok_safe = (vol_ratio >= 0.5) if is_safe else (vol_ok_1h or strong_gain)
         if gain_1h >= gain_min and vol_ok_safe:
-            _log(f"[S3] ✅ {symbol} 1H gain={gain_1h:.1f}% vol={vol_ratio:.1f}x RSI={rsi:.0f}")
+            if macd_bearish:
+                _log(f"[S3] {symbol} MACD هابط (hist={macd_h3:.4f}) — تخطي")
+                return None
+            _log(f"[S3] ✅ {symbol} 1H gain={gain_1h:.1f}% vol={vol_ratio:.1f}x RSI={rsi:.0f} MACD={macd_h3:.4f}")
             return {"strategy": "S3", "rsi": rsi, "gain_pct": gain_1h,
                     "vol_ratio": vol_ratio, "price": price, "trigger": "1H"}
 
@@ -2357,7 +2384,12 @@ class StrategyEngine:
             if vol_ratio < 1.0:
                 _log(f"[S6] {symbol} حجم منخفض جداً vol×{vol_ratio:.1f} — تخطي")
                 return None
-            _log(f"[S6🔭] {symbol} +{change_1h:.1f}%/1h RSI={rsi:.0f} vol×{vol_ratio:.1f} — إشارة مبكرة!")
+            # MACD على 5m — نرفض فقط إذا كان الهبوط حاداً (hist < -0.001)
+            macd_l, macd_s, macd_h = calc_macd(df5["close"])
+            if macd_h < -0.001:
+                _log(f"[S6] {symbol} MACD هابط حاد (hist={macd_h:.5f}) — تخطي")
+                return None
+            _log(f"[S6🔭] {symbol} +{change_1h:.1f}%/1h RSI={rsi:.0f} vol×{vol_ratio:.1f} MACD={macd_h:.5f} — إشارة مبكرة!")
             return {
                 "strategy": "S6",
                 "rsi": rsi,
@@ -2410,7 +2442,13 @@ class StrategyEngine:
                 _log(f"[S5] {symbol} حجم ضعيف vol×{vol_ratio:.1f} — تخطي")
                 return None
 
-            _log(f"[S5🚀] {symbol} +{change_pct:.1f}%/24h RSI={rsi:.0f} vol×{vol_ratio:.1f} — إشارة!")
+            # MACD — تحقق من الزخم (histogram > 0 = صاعد)
+            macd_l, macd_s, macd_h = calc_macd(df15["close"])
+            if macd_h < 0:
+                _log(f"[S5] {symbol} MACD هابط (hist={macd_h:.4f}) — تخطي")
+                return None
+
+            _log(f"[S5🚀] {symbol} +{change_pct:.1f}%/24h RSI={rsi:.0f} vol×{vol_ratio:.1f} MACD✅ — إشارة!")
             return {
                 "strategy": "S5",
                 "rsi": rsi,
@@ -3638,11 +3676,19 @@ class TelegramCommandHandler:
             change_24h = float(ticker.get("percentage") or 0)
             vol_24h    = float(ticker.get("quoteVolume") or 0)
 
-            # 3. RSI + EMA
+            # 3. RSI + EMA + MACD
             df1h = self.ex.fetch_ohlcv(symbol, "1h", 50)
             df15 = self.ex.fetch_ohlcv(symbol, "15m", 50)
-            rsi_1h = rsi_15 = ema_note = "N/A"
-            if df1h is not None and len(df1h) >= 15:
+            rsi_1h = rsi_15 = ema_note = macd_note = "N/A"
+            if df1h is not None and len(df1h) >= 26:
+                rsi_1h = round(calc_rsi(df1h["close"]), 1)
+                ema9  = calc_ema(df1h["close"], 9)
+                ema21 = calc_ema(df1h["close"], 21)
+                ema_note = "📈 صاعد" if ema9 > ema21 else "📉 هابط"
+                ml, ms, mh = calc_macd(df1h["close"])
+                macd_dir  = "🟢 صاعد" if mh > 0 else "🔴 هابط"
+                macd_note = f"{macd_dir} (hist={mh:.4f})"
+            elif df1h is not None and len(df1h) >= 15:
                 rsi_1h = round(calc_rsi(df1h["close"]), 1)
                 ema9  = calc_ema(df1h["close"], 9)
                 ema21 = calc_ema(df1h["close"], 21)
@@ -3685,9 +3731,10 @@ class TelegramCommandHandler:
             rsi_15m_ok = isinstance(rsi_15, float) and rsi_15 <= 72
             vol_ok = "🔥" in vol_note or "🟡" in vol_note   # vol_ratio >= 1.2
             vol_weak = "😴" in vol_note                       # vol_ratio < 1.2
-            ob_ok  = ob_ratio >= 0.4
+            ob_ok  = ob_ratio >= 0.6
+            macd_ok = "🟢" in macd_note if isinstance(macd_note, str) and macd_note != "N/A" else True
 
-            score = sum([has_signal, rsi_ok, ob_ok])  # الحجم شرط إلزامي، لا نقطة
+            score = sum([has_signal, rsi_ok, ob_ok, macd_ok])  # الحجم شرط إلزامي، لا نقطة
             base_sym = symbol.replace("/USDT", "")
 
             # الحجم الضعيف يمنع "فرصة جيدة" مهما كانت النقاط
@@ -3717,6 +3764,7 @@ class TelegramCommandHandler:
                 "━━━━━━━━━━━━━━━━━━━━",
                 f"📐 RSI 1h: <code>{rsi_1h}</code> | RSI 15m: <code>{rsi_15}</code>",
                 f"🔀 EMA (9/21): {ema_note}",
+                f"📊 MACD (1h): {macd_note}",
                 f"🌊 Volume Spike: {vol_note}",
                 f"📚 Order Book: {ob_note}",
                 "━━━━━━━━━━━━━━━━━━━━",
@@ -4353,8 +4401,10 @@ class Orchestrator:
                     _log(f"[FearGreed] 😱 {fg}/100 Extreme Fear — فرصة ذهبية!")
                     signal["fg_extreme_fear"] = True
 
-            # ── EMA Cross — فلتر اتجاه (يُطبَّق على S1، S2، S4 — S3 Rocket يُتجاوزه) ──
-            if self.cfg.ema_cross_enabled and signal.get("strategy") in ("S1", "S2", "S4"):
+            # ── EMA Cross — فلتر اتجاه (يُطبَّق على S1-S6، SAFE_COINS معفاة) ──
+            _SAFE_SET_EMA = {s.replace("/USDT","") for s in self.ex.SAFE_COINS}
+            _is_safe_ema  = symbol.replace("/USDT","") in _SAFE_SET_EMA
+            if self.cfg.ema_cross_enabled and not _is_safe_ema and signal.get("strategy") in ("S1", "S2", "S3", "S4", "S5", "S6"):
                 try:
                     df1h = await asyncio.get_event_loop().run_in_executor(
                         None, self.ex.fetch_ohlcv, symbol, "1h", 50
@@ -4398,7 +4448,7 @@ class Orchestrator:
                 ob_ratio = await asyncio.get_event_loop().run_in_executor(
                     None, self.ex.get_orderbook_pressure, symbol
                 )
-                if ob_ratio < 0.3:  # ضغط بيع حاد جداً — تجنب (خُفض من 0.8 إلى 0.3)
+                if ob_ratio < 0.6:  # ضغط بيع واضح — تجنب (رُفع من 0.3 إلى 0.6 لفلترة أقوى)
                     _log(f"[OrderBook] ⚠️ {symbol} ضغط بيع ({ob_ratio:.2f}) — تخطي")
                     return
                 # أضف نقاط إضافية إذا كان ضغط شراء قوي
