@@ -928,6 +928,11 @@ class Executor:
             base = sym[:-4]
             if base in STABLES or base in BANNED:
                 continue
+            # تصفية العقود المضاعفة (Leveraged Tokens): تنتهي بـ 3L/3S/UP/DOWN أو حرف B وحده
+            if (base.endswith("3L") or base.endswith("3S") or
+                    base.endswith("UP") or base.endswith("DOWN") or
+                    (base.endswith("B") and len(base) > 2 and base[-2].isupper())):
+                continue
             # تحقق من توفر العملة على MEXC
             mexc_sym = f"{base}/USDT"
             if mexc_markets and mexc_sym not in mexc_markets:
@@ -983,6 +988,11 @@ class Executor:
                 continue
             base = sym[:-4]
             if base in STABLES or base in BANNED:
+                continue
+            # تصفية العقود المضاعفة (Leveraged Tokens)
+            if (base.endswith("3L") or base.endswith("3S") or
+                    base.endswith("UP") or base.endswith("DOWN") or
+                    (base.endswith("B") and len(base) > 2 and base[-2].isupper())):
                 continue
             mexc_sym = f"{base}/USDT"
             if mexc_markets and mexc_sym not in mexc_markets:
@@ -3839,6 +3849,11 @@ class TelegramCommandHandler:
             base = sym[:-4]  # حذف USDT
             if base in ("USDC", "USDT", "BUSD", "TUSD", "FDUSD", "DAI", "USD1", "USDP"):
                 continue  # تجاهل stablecoins
+            # تصفية العقود المضاعفة (Leveraged Tokens): MINIMAXB, QNTB, CYPHB ...
+            if (base.endswith("3L") or base.endswith("3S") or
+                    base.endswith("UP") or base.endswith("DOWN") or
+                    (base.endswith("B") and len(base) > 2 and base[-2].isupper())):
+                continue
             pairs.append({
                 "symbol": base,
                 "price": price,
