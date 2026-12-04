@@ -1217,6 +1217,63 @@ def calc_macd(closes: pd.Series,
             float(histogram.iloc[-1]))
 
 
+def calc_bollinger(closes: pd.Series, period: int = 20, std_dev: float = 2.0) -> tuple[float, float, float]:
+    """
+    Bollinger Bands — يُعيد (upper, middle, lower).
+    السعر قرب الحد العلوي (>95%) = تشبع شرائي ⚠️
+    السعر قرب الحد السفلي (<5%)  = تشبع بيعي / فرصة ✅
+    %B = (price - lower) / (upper - lower)
+    """
+    if len(closes) < period:
+        last = float(closes.iloc[-1]) if len(closes) > 0 else 0.0
+        return last, last, last
+    sma   = closes.rolling(period).mean()
+    std   = closes.rolling(period).std()
+    upper = sma + std_dev * std
+    lower = sma - std_dev * std
+    return float(upper.iloc[-1]), float(sma.iloc[-1]), float(lower.iloc[-1])
+
+
+def calc_vwap(df: pd.DataFrame) -> float:
+    """
+    VWAP (Volume Weighted Average Price) — سعر التوازن الحقيقي.
+    السعر > VWAP = ترند صاعد ✅ (المشترون مسيطرون)
+    السعر < VWAP = ترند هابط ❌ (البائعون مسيطرون)
+    """
+    try:
+        if df is None or len(df) < 3:
+            return 0.0
+        typical = (df["high"] + df["low"] + df["close"]) / 3
+        vwap = (typical * df["vol"]).cumsum() / df["vol"].cumsum()
+        return float(vwap.iloc[-1])
+    except Exception:
+        return 0.0
+
+
+def calc_stoch_rsi(closes: pd.Series, rsi_period: int = 14, stoch_period: int = 14) -> tuple[float, float]:
+    """
+    Stochastic RSI — أحساس من RSI العادي لتحولات الزخم.
+    يُعيد (K, D) — القيم بين 0-100.
+    K > 80 = تشبع شرائي، K < 20 = تشبع بيعي / فرصة
+    K تقطع D من تحت للأعلى = إشارة شراء
+    """
+    if len(closes) < rsi_period + stoch_period:
+        return 50.0, 50.0
+    # احسب RSI لكل نقطة
+    delta = closes.diff()
+    gain  = delta.clip(lower=0).rolling(rsi_period).mean()
+    loss  = (-delta.clip(upper=0)).rolling(rsi_period).mean().replace(0, 1e-9)
+    rsi_series = 100 - 100 / (1 + gain / loss)
+    # احسب Stoch على RSI
+    rsi_min = rsi_series.rolling(stoch_period).min()
+    rsi_max = rsi_series.rolling(stoch_period).max()
+    denom   = (rsi_max - rsi_min).replace(0, 1e-9)
+    k_line  = 100 * (rsi_series - rsi_min) / denom
+    d_line  = k_line.rolling(3).mean()
+    return float(k_line.iloc[-1]) if not pd.isna(k_line.iloc[-1]) else 50.0, \
+           float(d_line.iloc[-1]) if not pd.isna(d_line.iloc[-1]) else 50.0
+
+
 def check_ema_cross(df: pd.DataFrame, fast: int = 9, slow: int = 21) -> str:
     """
     يفحص تقاطع EMA:
@@ -2257,6 +2314,14 @@ class StrategyEngine:
         macd_l3, macd_s3, macd_h3 = calc_macd(df1h["close"])
         macd_bearish = macd_h3 < 0 and not is_safe  # SAFE_COINS تُعفى من هذا الشرط
 
+        # Stochastic RSI — مؤشر إضافي للتشبع
+        stoch_k, stoch_d = calc_stoch_rsi(df1h["close"])
+        stoch_overbought = stoch_k > 85 and not is_safe  # تشبع حاد → تجنب
+
+        # VWAP — السعر يجب أن يكون فوق أو قريب من VWAP
+        vwap_1h = calc_vwap(df1h)
+        vwap_below = (price < vwap_1h * 0.985) and not is_safe  # أكثر من 1.5% تحت VWAP → ضعيف
+
         # شرط A: ارتفاع سريع في ساعة
         # للـ SAFE_COINS: عتبة مخففة (1%) لكن لا نزال نشترط حجم ≥ 0.5x
         # للـ altcoins: gain >= s3_gain_1h_min مع vol_ratio
@@ -2269,7 +2334,14 @@ class StrategyEngine:
             if macd_bearish:
                 _log(f"[S3] {symbol} MACD هابط (hist={macd_h3:.4f}) — تخطي")
                 return None
-            _log(f"[S3] ✅ {symbol} 1H gain={gain_1h:.1f}% vol={vol_ratio:.1f}x RSI={rsi:.0f} MACD={macd_h3:.4f}")
+            if stoch_overbought:
+                _log(f"[S3] {symbol} StochRSI متشبع (K={stoch_k:.0f}) — تخطي")
+                return None
+            if vwap_below:
+                _log(f"[S3] {symbol} السعر تحت VWAP — ترند هابط، تخطي")
+                return None
+            _log(f"[S3] ✅ {symbol} 1H gain={gain_1h:.1f}% vol={vol_ratio:.1f}x RSI={rsi:.0f} "
+                 f"MACD={macd_h3:.4f} StochK={stoch_k:.0f} VWAP={'✅' if not vwap_below else '❌'}")
             return {"strategy": "S3", "rsi": rsi, "gain_pct": gain_1h,
                     "vol_ratio": vol_ratio, "price": price, "trigger": "1H"}
 
@@ -2448,7 +2520,21 @@ class StrategyEngine:
                 _log(f"[S5] {symbol} MACD هابط (hist={macd_h:.4f}) — تخطي")
                 return None
 
-            _log(f"[S5🚀] {symbol} +{change_pct:.1f}%/24h RSI={rsi:.0f} vol×{vol_ratio:.1f} MACD✅ — إشارة!")
+            # Bollinger Bands — تحقق من التشبع (السعر لا يكون فوق 90% من النطاق)
+            bb_upper, bb_mid, bb_lower = calc_bollinger(df15["close"])
+            bb_width = bb_upper - bb_lower
+            bb_pct_b = (price - bb_lower) / bb_width if bb_width > 0 else 0.5
+            if bb_pct_b > 0.92:  # السعر فوق 92% من Bollinger → متشبع جداً
+                _log(f"[S5] {symbol} Bollinger %B={bb_pct_b:.2f} متشبع — تخطي")
+                return None
+
+            # VWAP — السعر يجب أن يكون فوق VWAP (تأكيد صعودي)
+            vwap = calc_vwap(df15)
+            vwap_ok = price >= vwap * 0.998 if vwap > 0 else True  # نقبل حتى 0.2% تحت VWAP
+
+            _log(f"[S5🚀] {symbol} +{change_pct:.1f}%/24h RSI={rsi:.0f} vol×{vol_ratio:.1f} "
+                 f"MACD✅ BB%={bb_pct_b:.2f} VWAP={'✅' if vwap_ok else '⚠️'} — إشارة!")
+            score = 70 + (5 if vwap_ok else 0)  # مكافأة إضافية إذا السعر فوق VWAP
             return {
                 "strategy": "S5",
                 "rsi": rsi,
@@ -2458,7 +2544,9 @@ class StrategyEngine:
                 "vol_ratio": vol_ratio,
                 "price": price,
                 "trigger": "top_gainer_momentum",
-                "score": 70,
+                "score": score,
+                "bb_pct_b": round(bb_pct_b, 2),
+                "vwap_ok": vwap_ok,
             }
         except Exception as e:
             _log(f"[S5] ⚠️ {symbol}: {e}")
@@ -3698,6 +3786,7 @@ class TelegramCommandHandler:
 
             # 4. Volume spike
             vol_note = "N/A"
+            vol_ratio = 0
             if df15 is not None and len(df15) >= 20:
                 vol_now = float(df15["vol"].iloc[-1])
                 vol_avg = float(df15["vol"].iloc[-20:-1].mean())
@@ -3706,7 +3795,27 @@ class TelegramCommandHandler:
 
             # 5. Order Book pressure
             ob_ratio = self.ex.get_orderbook_pressure(symbol)
-            ob_note = f"{ob_ratio:.2f} {'✅ شراء' if ob_ratio >= 0.5 else '⚠️ بيع'}"
+            ob_note = f"{ob_ratio:.2f} {'✅ شراء' if ob_ratio >= 0.6 else '⚠️ بيع'}"
+
+            # 5b. Bollinger Bands + VWAP + Stoch RSI
+            bb_note = stoch_note = vwap_note = "N/A"
+            if df1h is not None and len(df1h) >= 20:
+                _p = self.ex.live_price(symbol) or price
+                bb_u, bb_m, bb_l = calc_bollinger(df1h["close"])
+                bb_w = bb_u - bb_l
+                bb_b = (_p - bb_l) / bb_w if bb_w > 0 else 0.5
+                bb_pos = "🔴 متشبع" if bb_b > 0.9 else "🟡 نطاق وسط" if bb_b > 0.5 else "🟢 قاع"
+                bb_note = f"%B={bb_b:.2f} {bb_pos}"
+
+                sk, sd = calc_stoch_rsi(df1h["close"])
+                stoch_dir = "🔴 تشبع شرائي" if sk > 80 else "🟢 تشبع بيعي" if sk < 20 else "⚪ محايد"
+                stoch_note = f"K={sk:.0f} D={sd:.0f} {stoch_dir}"
+
+                vwap_1h = calc_vwap(df1h)
+                if vwap_1h > 0:
+                    vwap_diff = (_p - vwap_1h) / vwap_1h * 100
+                    vwap_pos  = "✅ فوق VWAP" if vwap_diff >= 0 else "⚠️ تحت VWAP"
+                    vwap_note = f"{vwap_pos} ({vwap_diff:+.2f}%)"
 
             # 6. فحص الاستراتيجيات
             sig_results = []
@@ -3765,6 +3874,9 @@ class TelegramCommandHandler:
                 f"📐 RSI 1h: <code>{rsi_1h}</code> | RSI 15m: <code>{rsi_15}</code>",
                 f"🔀 EMA (9/21): {ema_note}",
                 f"📊 MACD (1h): {macd_note}",
+                f"🎲 Stoch RSI: {stoch_note}",
+                f"📏 Bollinger: {bb_note}",
+                f"💧 VWAP (1h): {vwap_note}",
                 f"🌊 Volume Spike: {vol_note}",
                 f"📚 Order Book: {ob_note}",
                 "━━━━━━━━━━━━━━━━━━━━",
@@ -4382,6 +4494,24 @@ class Orchestrator:
                 _log(f"[News🔴] ⚠️ {symbol} عليها أخبار سلبية — تخطي")
                 return
 
+            # ── فلتر الوقت (Time-Based Quality Filter) ──
+            # الأوقات الذهبية بتوقيت مسقط (UTC+4):
+            #   08:00-12:00 (أوروبا تفتح)
+            #   14:00-18:00 (أمريكا تفتح)
+            #   20:00-00:00 (ذروة التداول العالمي)
+            # الأوقات الهادئة (02:00-06:00): نرفع عتبات القبول بـ 50%
+            _muscat_hour = (datetime.datetime.utcnow().hour + 4) % 24
+            _dead_hours  = 2 <= _muscat_hour <= 6   # السوق شبه ميت
+            if _dead_hours and not force_new_listing:
+                strat = signal.get("strategy", "")
+                vol_r = signal.get("vol_ratio", 1.0)
+                gain  = signal.get("gain_pct", 0.0)
+                # في الساعات الميتة نطلب زخماً أعلى بـ 50%
+                if strat in ("S3", "S5", "S6") and (vol_r < 2.0 or gain < 3.0):
+                    _log(f"[TimeFilter] 🌙 {symbol} ساعات هادئة ({_muscat_hour}:00 مسقط) — vol×{vol_r:.1f} gain={gain:.1f}% غير كافٍ")
+                    return
+                _log(f"[TimeFilter] 🌙 {symbol} ساعات هادئة لكن الإشارة قوية ({strat} vol×{vol_r:.1f}) — نقبل")
+
             # ── فلتر BTC Trend ──
             if self.cfg.btc_filter_enabled and not force_new_listing:
                 if self.btc_filter.is_market_crashed():
@@ -4488,7 +4618,7 @@ class Orchestrator:
                 _log(f"[CapAdj] 💰 {symbol} رأس مال: ${capital:.2f} × {capital_multiplier:.2f} = ${adj_capital:.2f}")
                 capital = adj_capital
 
-            # ── Open Interest — تحقق وسجّل ──
+            # ── Open Interest — تحقق وسجّل + block عند خطر liquidation ──
             if self.cfg.oi_enabled:
                 try:
                     oi_chg = await self.oi_monitor.refresh_symbol(session, symbol)
@@ -4499,8 +4629,9 @@ class Orchestrator:
                             _log(f"[OI📊] ✅ {symbol} OI↑{oi_chg:+.1f}% + Price↑ — زخم حقيقي!")
                             signal["oi_boost"] = True
                         elif oi_sig == "warning":
-                            _log(f"[OI📊] ⚠️ {symbol} OI↑{oi_chg:+.1f}% + Price↓ — احتمال liquidation")
-                            signal["oi_warning"] = True
+                            # OI ترتفع + سعر ينخفض = ضغط تصفية وشيك → تجنب الدخول
+                            _log(f"[OI📊] 🚫 {symbol} OI↑{oi_chg:+.1f}% + Price↓ — خطر liquidation، تخطي")
+                            return
                 except Exception:
                     pass
 
