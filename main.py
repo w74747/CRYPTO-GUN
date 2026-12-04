@@ -2923,48 +2923,90 @@ class TradeMonitor:
             self.slots.update(state.symbol, last_target_review=now)
             return
 
-        # ── الخروج الذكي المبكر: زخم ميت + خسارة بعد ساعتين ──
+        # ══════════════════════════════════════════════════════
+        # الخروج الذكي — ثلاثة مستويات
+        # ══════════════════════════════════════════════════════
         time_in_trade = now - state.opened_at
+        hrs_in_trade  = time_in_trade / 3600
         pnl_pct_now   = (price - state.entry_price) / state.entry_price * 100 if state.entry_price else 0
-        EARLY_EXIT_MIN_TIME = 7200   # ساعتان على الأقل في الصفقة
-        EARLY_EXIT_LOSS_PCT = -1.5   # السعر أقل من الدخول بـ 1.5%+
-        EARLY_EXIT_RSI_MAX  = 45     # RSI أقل من 45 = زخم ميت تماماً
+        is_safe_sym   = state.symbol.replace("/USDT","") in {s.replace("/USDT","") for s in self.ex.SAFE_COINS}
 
-        if time_in_trade >= EARLY_EXIT_MIN_TIME and pnl_pct_now <= EARLY_EXIT_LOSS_PCT:
+        exit_reason = None
+        exit_msg    = ""
+
+        # ── المستوى 1: حد زمني مطلق — 48 ساعة بدون TP1 ──
+        # صفقة عمرها يومان ولم تصل TP1 = ميتة، أطلق سراح رأس المال
+        MAX_TRADE_HOURS = 48
+        if hrs_in_trade >= MAX_TRADE_HOURS and not state.partial1_done:
+            exit_reason = "max_time_exceeded"
+            exit_msg = (
+                f"⏰ تجاوز الحد الزمني — {state.symbol.replace('/USDT','')}\n"
+                f"⏱ في الصفقة: {hrs_in_trade:.0f} ساعة (حد 48h)\n"
+                f"📊 P&L: {pnl_pct_now:+.1f}%\n"
+                f"💡 تحرير رأس المال للفرص الجديدة"
+            )
+
+        # ── المستوى 2: 24 ساعة + خسارة + زخم ميت ──
+        # صفقة يوم كامل في الخسارة ولا أمل
+        elif hrs_in_trade >= 24 and pnl_pct_now <= -2.0 and not state.partial1_done:
+            try:
+                df1h = await asyncio.get_event_loop().run_in_executor(
+                    None, self.ex.fetch_ohlcv, state.symbol, "1h", 24
+                )
+                if df1h is not None and len(df1h) >= 10:
+                    rsi_1h = calc_rsi(df1h["close"])
+                    macd_l, macd_s, macd_h = calc_macd(df1h["close"])
+                    # زخم ميت تماماً: RSI منخفض + MACD هابط
+                    if rsi_1h <= 48 and macd_h < 0:
+                        exit_reason = "dead_momentum_24h"
+                        exit_msg = (
+                            f"🧠 زخم ميت بعد 24h — {state.symbol.replace('/USDT','')}\n"
+                            f"⏱ في الصفقة: {hrs_in_trade:.0f} ساعة\n"
+                            f"📉 P&L: {pnl_pct_now:+.1f}%\n"
+                            f"📊 RSI={rsi_1h:.0f} | MACD hist={macd_h:.5f}\n"
+                            f"💡 لا مؤشر على انتعاش قريب"
+                        )
+            except Exception as e:
+                _log(f"[SmartExit] ⚠️ 24h check {state.symbol}: {e}")
+
+        # ── المستوى 3: ساعتان + خسارة + سعر هابط + RSI ميت ──
+        # الخروج الكلاسيكي للحالات الواضحة
+        elif hrs_in_trade >= 2 and pnl_pct_now <= -1.5 and not exit_reason:
             try:
                 df15 = await asyncio.get_event_loop().run_in_executor(
                     None, self.ex.fetch_ohlcv, state.symbol, "15m", 20
                 )
                 if df15 is not None and len(df15) >= 10:
                     rsi_now = calc_rsi(df15["close"])
-                    # تحقق أن السعر لا يرتفع (ليس في بداية انتعاش)
                     last4 = df15["close"].iloc[-4:].values
-                    price_falling = last4[-1] < last4[0]  # السعر أقل من 4 شموع مضت
-                    if rsi_now <= EARLY_EXIT_RSI_MAX and price_falling:
-                        hrs = time_in_trade / 3600
-                        _log(f"[SmartExit] 🧠 {state.symbol} زخم ميت! "
-                             f"RSI={rsi_now:.0f} pnl={pnl_pct_now:.1f}% "
-                             f"منذ {hrs:.1f}h → خروج مبكر بدل انتظار SL")
-                        # إرسال إشعار Telegram قبل الإغلاق
-                        try:
-                            import urllib.request as _ur, urllib.parse as _up
-                            _msg = (
-                                f"🧠 خروج ذكي مبكر — {state.symbol.replace('/USDT','')}\n"
-                                f"⏱ في الصفقة: {hrs:.1f} ساعة\n"
-                                f"📉 الخسارة الحالية: {pnl_pct_now:.1f}%\n"
-                                f"📊 RSI={rsi_now:.0f} (زخم ميت)\n"
-                                f"💡 الخروج الآن يوفر مقارنةً بانتظار SL"
-                            )
-                            _url = (f"https://api.telegram.org/bot{self.cfg.telegram_token}"
-                                    f"/sendMessage?chat_id={self.cfg.telegram_chat_id}"
-                                    f"&text={_up.quote(_msg)}&parse_mode=HTML")
-                            _ur.urlopen(_url, timeout=5)
-                        except Exception:
-                            pass
-                        await self._close_position(state, price, "smart_exit_dead_momentum")
-                        return
+                    price_falling = last4[-1] < last4[0]
+                    if rsi_now <= 40 and price_falling:
+                        exit_reason = "smart_exit_dead_momentum"
+                        exit_msg = (
+                            f"🧠 خروج ذكي مبكر — {state.symbol.replace('/USDT','')}\n"
+                            f"⏱ في الصفقة: {hrs_in_trade:.1f} ساعة\n"
+                            f"📉 P&L: {pnl_pct_now:+.1f}%\n"
+                            f"📊 RSI={rsi_now:.0f} (زخم ميت)\n"
+                            f"💡 الخروج الآن أفضل من انتظار SL"
+                        )
             except Exception as e:
                 _log(f"[SmartExit] ⚠️ {state.symbol}: {e}")
+
+        # ── تنفيذ الخروج (أياً كان المستوى) ──
+        if exit_reason:
+            hrs = time_in_trade / 3600
+            _log(f"[SmartExit] 🚪 {state.symbol} [{exit_reason}] "
+                 f"pnl={pnl_pct_now:.1f}% منذ {hrs:.1f}h")
+            try:
+                import urllib.request as _ur2, urllib.parse as _up2
+                _url = (f"https://api.telegram.org/bot{self.cfg.telegram_token}"
+                        f"/sendMessage?chat_id={self.cfg.telegram_chat_id}"
+                        f"&text={_up2.quote(exit_msg)}")
+                _ur2.urlopen(_url, timeout=5)
+            except Exception:
+                pass
+            await self._close_position(state, price, exit_reason)
+            return
 
         sym = state.symbol
         old_sl  = state.sl_price
