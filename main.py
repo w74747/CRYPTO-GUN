@@ -4780,8 +4780,8 @@ class Orchestrator:
             if base in self.ex._geo_blocked:
                 return  # محجوبة جغرافياً (11444)
 
-            # ── فلتر التكرار: لا تفتح نفس العملة أكثر من مرتين في 24 ساعة ──
-            MAX_TRADES_PER_SYMBOL_24H = 2
+            # ── فلتر التكرار: لا تفتح نفس العملة أكثر من مرة واحدة في 24 ساعة ──
+            MAX_TRADES_PER_SYMBOL_24H = 1
             try:
                 recent_count = self.db.execute(
                     """SELECT COUNT(*) as cnt FROM trades
