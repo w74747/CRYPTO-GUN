@@ -5081,9 +5081,9 @@ class Orchestrator:
                 f"Gain={signal['gain_pct']:.1f}% | Vol×{signal['vol_ratio']:.1f}{boost_note}\n"
                 f"{fg_line}"
                 "━━━━━━━━━━━━━━━━━━━━\n"
-                f"🎯 TP1: <code>{targets['tp1']:.6g}</code>\n"
-                f"🎯 TP2: <code>{targets['tp2']:.6g}</code>\n"
-                f"🛡 SL: <code>{targets['sl']:.6g}</code>\n"
+                f"🎯 TP1: <code>{targets['tp1']:.6g}</code>  (+{(targets['tp1']-price)/price*100:.1f}%)\n"
+                f"🎯 TP2: <code>{targets['tp2']:.6g}</code>  (+{(targets['tp2']-price)/price*100:.1f}%)\n"
+                f"🛡 SL:  <code>{targets['sl']:.6g}</code>  ({(targets['sl']-price)/price*100:.1f}%)\n"
                 f"🤖 AI: {ai_vote}", "trade_open"
             )
             _log(f"[Orchestrator] ✅ {signal['strategy']} {symbol} @ {price:.6g} [{signal_source}]")
@@ -5339,9 +5339,9 @@ class Orchestrator:
                                             f"📍 دخول: <code>{price_b:.6g}</code>\n"
                                             f"📊 24H gain={pct:.1f}%\n"
                                             "━━━━━━━━━━━━━━━━━━━━\n"
-                                            f"🎯 TP1: <code>{targets['tp1']:.6g}</code>\n"
-                                            f"🎯 TP2: <code>{targets['tp2']:.6g}</code>\n"
-                                            f"🛡 SL: <code>{targets['sl']:.6g}</code>", "trade_open"
+                                            f"🎯 TP1: <code>{targets['tp1']:.6g}</code>  (+{(targets['tp1']-price_b)/price_b*100:.1f}%)\n"
+                                            f"🎯 TP2: <code>{targets['tp2']:.6g}</code>  (+{(targets['tp2']-price_b)/price_b*100:.1f}%)\n"
+                                            f"🛡 SL:  <code>{targets['sl']:.6g}</code>  ({(targets['sl']-price_b)/price_b*100:.1f}%)", "trade_open"
                                         )
                                         self._session_bought[sym] = time.time()
                                         self._closed_cooldown[sym] = time.time()  # cooldown فوري
