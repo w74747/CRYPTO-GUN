@@ -3931,11 +3931,15 @@ class TelegramCommandHandler:
             score = sum([has_signal, rsi_ok, ob_ok, macd_ok])  # الحجم شرط إلزامي، لا نقطة
             base_sym = symbol.replace("/USDT", "")
 
-            # الحجم الضعيف يمنع "فرصة جيدة" مهما كانت النقاط
-            if vol_weak:
-                verdict = (f"🔴 <b>حجم ضعيف جداً (×{vol_note.split('×')[1].split(' ')[0] if '×' in vol_note else '?'})</b>\n"
-                           f"⚠️ لا تدخل — الحجم أقل من المتوسط\n"
-                           f"👁 راقبها حتى يرتفع الحجم: /watch {base_sym}")
+            # الحجم الضعيف يخفض الحكم لكن لا يمنع العرض إذا كانت الإشارات قوية
+            if vol_weak and score < 2:
+                verdict = (f"🟡 <b>حجم منخفض (×{vol_note.split('×')[1].split(' ')[0] if '×' in vol_note else '?'})</b>\n"
+                           f"⚠️ انتظر ارتفاع الحجم قبل الدخول\n"
+                           f"👁 راقبها: /watch {base_sym}")
+            elif vol_weak and score >= 2:
+                verdict = (f"🟡 <b>إشارات جيدة لكن حجم منخفض (×{vol_note.split('×')[1].split(' ')[0] if '×' in vol_note else '?'})</b>\n"
+                           f"⚠️ ادخل بحذر أو انتظر تأكيد الحجم\n"
+                           f"👁 راقبها: /watch {base_sym}")
             elif not rsi_15m_ok:
                 verdict = (f"🟡 <b>RSI 15m متشبع ({rsi_15:.0f})</b> — انتظر تراجعاً\n"
                            f"👁 راقبها: /watch {base_sym}")
