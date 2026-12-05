@@ -4248,6 +4248,7 @@ class TelegramCommandHandler:
                         "time_filter": "ساعات ميتة",
                         "btc_bear": "BTC في موجة هبوط",
                         "cooldown": "في فترة cooldown",
+                        "repeat_24h": "تكررت أكثر من مرتين اليوم",
                         "ai_reject": "الذكاء الاصطناعي رفضها",
                         "rsi_overbought": "RSI مشبع شراء",
                         "vol_low": "حجم ضعيف",
@@ -4778,6 +4779,22 @@ class Orchestrator:
                 return
             if base in self.ex._geo_blocked:
                 return  # محجوبة جغرافياً (11444)
+
+            # ── فلتر التكرار: لا تفتح نفس العملة أكثر من مرتين في 24 ساعة ──
+            MAX_TRADES_PER_SYMBOL_24H = 2
+            try:
+                recent_count = self.db.execute(
+                    """SELECT COUNT(*) as cnt FROM trades
+                       WHERE symbol = %s
+                         AND opened_at >= NOW() - INTERVAL '24 hours'""",
+                    (symbol,), fetch=True
+                )
+                cnt_24h = int((recent_count[0]["cnt"] if recent_count else 0))
+                if cnt_24h >= MAX_TRADES_PER_SYMBOL_24H:
+                    _log(f"[RepeatFilter] 🚫 {symbol} فُتحت {cnt_24h}× في 24h — تخطي")
+                    return
+            except Exception:
+                pass  # إذا فشل الاستعلام → نكمل بدون حجب
 
             # اختر الاستراتيجية بناءً على المصدر
             signal = None
