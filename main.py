@@ -3647,7 +3647,8 @@ class TelegramCommandHandler:
     يستقبل أوامر من Telegram عبر polling ويُنفّذها:
     /check TLM  → يفحص العملة بكل الأدوات ويُرسل تقريراً
     /check TLM/USDT → نفسه
-    /status     → عدد الصفقات المفتوحة والرصيد
+    /status     → حالة البوت هذا الشهر
+    /status N   → إحصاءات آخر N يوم (مثال: /status 7)
     /slots      → تفاصيل الصفقات المفتوحة
     """
     POLL_URL = "https://api.telegram.org/bot{token}/getUpdates"
@@ -3726,7 +3727,13 @@ class TelegramCommandHandler:
             await self._cmd_check(session, chat_id, sym_input)
 
         elif cmd == "/status":
-            await self._cmd_status(session, chat_id)
+            days = None
+            if args:
+                try:
+                    days = int(args[0])
+                except ValueError:
+                    pass
+            await self._cmd_status(session, chat_id, days=days)
 
         elif cmd == "/slots":
             await self._cmd_slots(session, chat_id)
@@ -3822,7 +3829,8 @@ class TelegramCommandHandler:
                 "/watchlist — قائمة العملات تحت المراقبة\n"
                 "/pnl — سجل كل الصفقات مع الأرباح والخسائر 💰\n"
                 "/report — تقرير يومي فوري (أفضل 20 + مقارنة البوت)\n"
-                "/status — الرصيد والصفقات المفتوحة\n"
+                "/status — حالة هذا الشهر\n"
+                "/status N — إحصاءات آخر N يوم (مثال: /status 7)\n"
                 "/slots — تفاصيل الصفقات الحالية\n"
                 "/close BNB — إغلاق يدوي لصفقة بالرمز 🔴\n"
                 "/help — هذه القائمة")
@@ -4555,24 +4563,89 @@ class TelegramCommandHandler:
             )
             # لا تحذفها تلقائياً — قد ترتفع أكثر
 
-    async def _cmd_status(self, session: aiohttp.ClientSession, chat_id: str):
-        """يُرسل ملخص الوضع الحالي"""
+    async def _cmd_status(self, session: aiohttp.ClientSession, chat_id: str, days: int = None):
+        """يُرسل ملخص الوضع الحالي — اختياري: /status 7 لآخر 7 أيام"""
         try:
             balance  = self.ex.free_usdt()
             invested = sum(s.capital for s in self.slots.all())
-            monthly  = self.db.get_monthly_summary()
-            open_trades = self.slots.all()
-            lines = [
-                "📊 <b>حالة البوت</b>",
-                "━━━━━━━━━━━━━━━━━━━━",
-                f"💼 رصيد حر: <code>${balance:.2f}</code>",
-                f"📦 مستثمر: <code>${invested:.2f}</code>",
-                f"🔢 صفقات مفتوحة: <code>{self.slots.used}</code>",
-                "━━━━━━━━━━━━━━━━━━━━",
-                f"📅 هذا الشهر: {monthly['total']} صفقة",
-                f"💰 P&L: <code>${monthly['pnl']:.2f}</code>",
-                f"🎯 Win Rate: <code>{monthly['winrate']}%</code>",
-            ]
+
+            if days and days > 0:
+                # ملخص آخر N يوم
+                rows = self.db.execute(
+                    """SELECT
+                         COUNT(*) as total,
+                         SUM(CASE WHEN net_pnl_usd > 0 THEN 1 ELSE 0 END) as wins,
+                         COALESCE(SUM(net_pnl_usd), 0) as pnl
+                       FROM trades
+                       WHERE closed_at IS NOT NULL
+                         AND opened_at >= NOW() - INTERVAL '%s days'""",
+                    (days,), fetch=True
+                )
+                r = dict(rows[0]) if rows else {}
+                total   = int(r.get("total") or 0)
+                wins    = int(r.get("wins") or 0)
+                pnl     = float(r.get("pnl") or 0)
+                winrate = round(wins / total * 100, 1) if total else 0
+                period_label = f"آخر {days} {'يوم' if days == 1 else 'أيام'}"
+
+                # أفضل وأسوأ 3 صفقات في الفترة
+                best = self.db.execute(
+                    """SELECT symbol, net_pnl_usd, net_pnl_pct FROM trades
+                       WHERE closed_at IS NOT NULL
+                         AND opened_at >= NOW() - INTERVAL '%s days'
+                       ORDER BY net_pnl_usd DESC LIMIT 3""",
+                    (days,), fetch=True
+                ) or []
+                worst = self.db.execute(
+                    """SELECT symbol, net_pnl_usd, net_pnl_pct FROM trades
+                       WHERE closed_at IS NOT NULL
+                         AND opened_at >= NOW() - INTERVAL '%s days'
+                       ORDER BY net_pnl_usd ASC LIMIT 3""",
+                    (days,), fetch=True
+                ) or []
+
+                lines = [
+                    f"📊 <b>إحصاءات {period_label}</b>",
+                    "━━━━━━━━━━━━━━━━━━━━",
+                    f"💼 رصيد حر: <code>${balance:.2f}</code>",
+                    f"📦 مستثمر: <code>${invested:.2f}</code>",
+                    f"🔢 صفقات مفتوحة: <code>{self.slots.used}</code>",
+                    "━━━━━━━━━━━━━━━━━━━━",
+                    f"📅 الصفقات المغلقة: {total}",
+                    f"💰 P&L: <code>${pnl:+.2f}</code>",
+                    f"🎯 Win Rate: <code>{winrate}%</code>  ({wins}✅ / {total - wins}❌)",
+                ]
+                if best:
+                    lines.append("━━━━━━━━━━━━━━━━━━━━")
+                    lines.append("🏆 <b>أفضل صفقات:</b>")
+                    for r in best:
+                        r = dict(r)
+                        sym = r.get("symbol","").replace("/USDT","")
+                        lines.append(f"  🟢 {sym}: <code>${float(r.get('net_pnl_usd') or 0):+.2f}</code>  ({float(r.get('net_pnl_pct') or 0):+.1f}%)")
+                if worst and float(dict(worst[0]).get("net_pnl_usd") or 0) < 0:
+                    lines.append("━━━━━━━━━━━━━━━━━━━━")
+                    lines.append("⚠️ <b>أسوأ صفقات:</b>")
+                    for r in worst:
+                        r = dict(r)
+                        sym = r.get("symbol","").replace("/USDT","")
+                        lines.append(f"  🔴 {sym}: <code>${float(r.get('net_pnl_usd') or 0):+.2f}</code>  ({float(r.get('net_pnl_pct') or 0):+.1f}%)")
+            else:
+                # الوضع الافتراضي: هذا الشهر
+                monthly = self.db.get_monthly_summary()
+                lines = [
+                    "📊 <b>حالة البوت</b>",
+                    "━━━━━━━━━━━━━━━━━━━━",
+                    f"💼 رصيد حر: <code>${balance:.2f}</code>",
+                    f"📦 مستثمر: <code>${invested:.2f}</code>",
+                    f"🔢 صفقات مفتوحة: <code>{self.slots.used}</code>",
+                    "━━━━━━━━━━━━━━━━━━━━",
+                    f"📅 هذا الشهر: {monthly['total']} صفقة",
+                    f"💰 P&L: <code>${monthly['pnl']:.2f}</code>",
+                    f"🎯 Win Rate: <code>{monthly['winrate']}%</code>",
+                    "━━━━━━━━━━━━━━━━━━━━",
+                    "💡 <i>تلميح: /status 7 لآخر 7 أيام</i>",
+                ]
+
             await self._send(session, chat_id, "\n".join(lines))
         except Exception as e:
             await self._send(session, chat_id, f"⚠️ {e}")
