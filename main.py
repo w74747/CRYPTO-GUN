@@ -880,7 +880,7 @@ class Executor:
                 t = tickers.get(sym, {})
                 pct = float(t.get("percentage") or t.get("change") or 0)
                 vol_usd = float(t.get("quoteVolume") or 0)
-                if pct >= 1.0 and vol_usd > 50000:  # عتبة مخففة للـ SAFE_COINS
+                if pct >= 3.0 and vol_usd > 2_000_000:  # رفعنا عتبة SAFE_COINS: 3%+ و$2M حجم
                     safe_with_gain.append(sym)
                 else:
                     safe_no_gain.append(sym)  # إضافة حتى بدون gain (للـ fallback)
@@ -2265,20 +2265,17 @@ class StrategyEngine:
                 price_c  = float(t.get("last") or t.get("close") or 0)
                 vol_usd  = float(t.get("quoteVolume") or 0)
 
-                # شرط D: SAFE_COINS — gain إيجابي (>0.5%) + حجم كافٍ
-                # نحسب vol_ratio تقريبي من الـ cache إذا أمكن
+                # شرط D: SAFE_COINS — gain إيجابي (>3%) + حجم كافٍ $2M+
+                # رفعنا العتبة من 0.5% إلى 3% لتقليل الصفقات الضعيفة
                 _cached_vol_ratio = 1.0
                 try:
-                    _vols = [float((cached.get(symbol) or {}).get("quoteVolume") or 0)]
-                    # نستخدم حجم spot بدلاً من ratio — نشترط $500K كحد أدنى
-                    # + حجم أعلى من $2M يعني safe بالتأكيد
-                    if vol_usd < 300_000:
+                    if vol_usd < 500_000:
                         _cached_vol_ratio = 0.3  # حجم ضعيف جداً
-                    elif vol_usd < 1_000_000:
+                    elif vol_usd < 2_000_000:
                         _cached_vol_ratio = 0.6  # حجم متوسط
                 except Exception:
                     pass
-                if is_safe and gain_24h >= 0.5 and price_c > 0 and vol_usd >= 500000 and _cached_vol_ratio >= 0.5:
+                if is_safe and gain_24h >= 3.0 and price_c > 0 and vol_usd >= 2_000_000 and _cached_vol_ratio >= 0.6:
                     _log(f"[S3🛡️] {symbol} SAFE 24H={gain_24h:.1f}% vol=${vol_usd/1e6:.1f}M — safe fast-track!")
                     return {"strategy": "S3", "rsi": 50, "gain_pct": gain_24h,
                             "vol_ratio": _cached_vol_ratio, "price": price_c, "trigger": "SAFE_24H"}
@@ -2312,24 +2309,23 @@ class StrategyEngine:
 
         # MACD على 1H — فلتر إضافي: نرفض إذا كان الزخم هابطاً بوضوح
         macd_l3, macd_s3, macd_h3 = calc_macd(df1h["close"])
-        macd_bearish = macd_h3 < 0 and not is_safe  # SAFE_COINS تُعفى من هذا الشرط
+        macd_bearish = macd_h3 < 0  # جميع العملات تخضع لفلتر MACD بما فيها SAFE_COINS
 
         # Stochastic RSI — مؤشر إضافي للتشبع
         stoch_k, stoch_d = calc_stoch_rsi(df1h["close"])
-        stoch_overbought = stoch_k > 85 and not is_safe  # تشبع حاد → تجنب
+        stoch_overbought = stoch_k > 85  # جميع العملات تخضع لفلتر StochRSI
 
         # VWAP — السعر يجب أن يكون فوق أو قريب من VWAP
         vwap_1h = calc_vwap(df1h)
-        vwap_below = (price < vwap_1h * 0.985) and not is_safe  # أكثر من 1.5% تحت VWAP → ضعيف
+        vwap_below = (price < vwap_1h * 0.985)  # جميع العملات: أكثر من 1.5% تحت VWAP → ضعيف
 
         # شرط A: ارتفاع سريع في ساعة
         # للـ SAFE_COINS: عتبة مخففة (1%) لكن لا نزال نشترط حجم ≥ 0.5x
         # للـ altcoins: gain >= s3_gain_1h_min مع vol_ratio
         vol_ok_1h   = vol_ratio >= self.cfg.s3_vol_spike
         strong_gain = gain_1h >= (self.cfg.s3_gain_1h_min + 2.0)  # 5%
-        gain_min = 1.0 if is_safe else self.cfg.s3_gain_1h_min
-        # SAFE_COINS: نقبل حجم أقل (0.5x) لكن ليس ضعيفاً جداً (Vol×0.3 مرفوض)
-        vol_ok_safe = (vol_ratio >= 0.5) if is_safe else (vol_ok_1h or strong_gain)
+        gain_min = self.cfg.s3_gain_1h_min  # نفس العتبة للجميع — لا استثناء لـ SAFE_COINS
+        vol_ok_safe = vol_ok_1h or strong_gain  # نفس شرط الحجم للجميع
         if gain_1h >= gain_min and vol_ok_safe:
             if macd_bearish:
                 _log(f"[S3] {symbol} MACD هابط (hist={macd_h3:.4f}) — تخطي")
