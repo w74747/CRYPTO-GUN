@@ -5378,6 +5378,20 @@ class Orchestrator:
                                         break
                                     if not self.slots.can_open(sym, balance):
                                         continue
+                                    # ── RepeatFilter: لا تفتح نفس العملة أكثر من مرة في 24 ساعة ──
+                                    try:
+                                        _rc = self.db.execute(
+                                            """SELECT COUNT(*) as cnt FROM trades
+                                               WHERE symbol = %s
+                                                 AND opened_at >= NOW() - INTERVAL '24 hours'""",
+                                            (sym,), fetch=True
+                                        )
+                                        _cnt = int((_rc[0]["cnt"] if _rc else 0))
+                                        if _cnt >= 1:
+                                            _log(f"[SafeScan][RepeatFilter] 🚫 {sym} فُتحت {_cnt}× في 24h — تخطي")
+                                            continue
+                                    except Exception:
+                                        pass
                                     _log(f"[SafeScan] 🛒 شراء مباشر: {sym} @ {price_s:.6g} gain={pct:.1f}%")
                                     result = await asyncio.get_event_loop().run_in_executor(
                                         None, self.ex.market_buy, sym, capital
