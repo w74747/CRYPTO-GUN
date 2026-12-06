@@ -2222,6 +2222,10 @@ class StrategyEngine:
         vol       = float(df4h["vol"].iloc[-1])
         vol_avg   = float(df4h["vol"].iloc[-20:].mean())
         vol_ratio = vol / vol_avg if vol_avg > 0 else 0
+        # فلتر الحجم: نرفض إذا كان حجم التداول أقل من 50% من المتوسط
+        if vol_ratio < 0.5:
+            _log(f"[S1] {symbol} حجم ضعيف جداً vol×{vol_ratio:.2f} — تخطي")
+            return None
         return {"strategy": "S1", "rsi": rsi_now, "gain_pct": 0, "vol_ratio": vol_ratio, "price": price}
 
     # ─── S2: Momentum ─────────────────────────────────────────
