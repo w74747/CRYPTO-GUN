@@ -3296,6 +3296,16 @@ class TradeMonitor:
                                 tp1   = float(t.get("tp1_price", 0)) or entry * 1.05
                                 qty   = max(actual_qty, float(t.get("filled_qty", 0)))
                                 cap   = float(t.get("capital_usd", qty * self.ex.live_price(sym)))
+                                # فحص صحة SL/TP — إذا كانت مكسورة نُعيد حسابها من السعر الحالي
+                                cur_price = self.ex.live_price(sym)
+                                if entry > 0 and cur_price > 0:
+                                    sl_pct  = abs(sl - entry) / entry if entry > 0 else 0
+                                    tp1_pct = abs(tp1 - entry) / entry if entry > 0 else 0
+                                    if sl_pct < 0.001 or tp1_pct < 0.001 or sl >= entry or tp1 <= entry:
+                                        # SL/TP مكسورة → أعد الحساب من السعر الحالي
+                                        sl  = cur_price * 0.97
+                                        tp1 = cur_price * 1.03
+                                        _log(f"[Reconcile] 🔧 {sym}: SL/TP مكسور → أُعيد حساب SL={sl:.6g} TP={tp1:.6g}")
                                 state = SlotState(
                                     symbol=sym, strategy=t.get("strategy", "RESTORED"),
                                     entry_price=entry, filled_qty=qty, remaining_qty=qty,
