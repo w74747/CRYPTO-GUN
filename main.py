@@ -3398,6 +3398,15 @@ class AutoHeal:
                 tp1   = float(t.get("tp1_price", 0))
                 if sl <= 0 and entry > 0:
                     sl = entry * (1 - self.cfg.s1_sl_pct / 100)
+                # ── فحص صحة SL/TP — إذا كانت مكسورة أو غير منطقية نُصلحها ──
+                if entry > 0 and price > 0:
+                    sl_pct  = abs(sl - entry) / entry if entry > 0 else 0
+                    tp1_pct = abs(tp1 - entry) / entry if entry > 0 else 0
+                    if sl_pct < 0.001 or tp1_pct < 0.001 or sl >= entry or tp1 <= entry:
+                        old_sl, old_tp1 = sl, tp1
+                        sl  = price * (1 - self.cfg.s1_sl_pct / 100)
+                        tp1 = price * (1 + self.cfg.s1_tp1_pct / 100)
+                        _log(f"[AutoHeal] 🔧 {sym}: SL/TP مكسور (SL={old_sl:.6g} TP={old_tp1:.6g}) → أُعيد حساب SL={sl:.6g} TP={tp1:.6g}")
 
                 # ── مراجعة الأهداف: هل لا تزال منطقية؟ ──
                 review = self._review_targets(sym, entry, price, sl, tp1,
