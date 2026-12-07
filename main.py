@@ -4949,6 +4949,17 @@ class Orchestrator:
             except Exception:
                 pass  # إذا فشل الاستعلام → نكمل بدون حجب
 
+            # ── فلتر السعر الأدنى: نرفض العملات الشبه-ميتة (أقل من 1e-9 دولار) ──
+            # AIDOGE بسعر 4e-12 مثال — مستحيل تداولها بشكل سليم
+            MIN_PRICE = 1e-9
+            try:
+                _quick_price = self.ex.live_price(symbol)
+                if _quick_price > 0 and _quick_price < MIN_PRICE:
+                    _log(f"[PriceFilter] 🚫 {symbol} سعر={_quick_price:.3e} < {MIN_PRICE:.0e} — تخطي")
+                    return
+            except Exception:
+                pass
+
             # اختر الاستراتيجية بناءً على المصدر
             signal = None
 
