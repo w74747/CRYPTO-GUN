@@ -3436,6 +3436,16 @@ class AutoHeal:
                 sym   = t["symbol"]
                 base  = sym.replace("/USDT", "")
                 price = self.ex.live_price(sym)
+
+                # ── فلتر السعر: عملات بسعر < 1e-9 شبه ميتة → أغلق مباشرة ──
+                if price > 0 and price < 1e-9:
+                    _log(f"[AutoHeal] 🚫 {sym} سعر={price:.3e} < 1e-9 — عملة ميتة، إغلاق مباشر")
+                    try:
+                        self.db.close_trade(t["id"], price, 0, "dead_coin_autoheal", 0, 0)
+                    except Exception:
+                        pass
+                    continue
+
                 # ✅ استخدم free + used (الكميات المقيدة بأوردرات مفتوحة)
                 free_qty = float(bal.get(base, {}).get("free", 0))
                 used_qty = float(bal.get(base, {}).get("used", 0))
