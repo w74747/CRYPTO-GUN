@@ -2677,6 +2677,15 @@ class StrategyEngine:
             tp3_pct = tp1_pct * 3.5
             sl_pct  = max(5.0, atr_pct * 1.5)
 
+        elif s in ("S5", "S6"):
+            # Top Gainer / Early Mover: زخم قوي من السوق → أهداف طموحة
+            # TP1 يعادل ~نصف الحركة المحققة بالفعل، TP2 يستهدف استمرار الموجة
+            momentum_boost = min(2.5, 1.0 + (gain / 30) + (vol_r / 8))
+            tp1_pct = max(sl_pct * rr_min, atr_pct * 2.0 * momentum_boost)
+            tp1_pct = max(5.0, min(20.0, tp1_pct))   # حدود: 5%-20%
+            tp2_pct = tp1_pct * 2.5                   # TP2 أبعد بكثير
+            tp3_pct = tp2_pct * 1.5
+
         else:  # S3 Rocket
             # rocket: الزخم قوي → TP بناءً على قوة الإشارة
             # كلما زاد gain_pct وvol_ratio كلما رفعنا الهدف
