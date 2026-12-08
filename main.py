@@ -2868,11 +2868,22 @@ class TradeMonitor:
                     pass
                 self.slots.update(state.symbol, tp1_order_id="")
         if (check_val < 1.0 or is_old_dust) and qty > 0:
-            _log(f"[Monitor] 🧹 {state.symbol} غبار (val=${check_val:.4f} cap=${state.capital:.1f}) → تحرير slot")
+            _log(f"[Monitor] 🧹 {state.symbol} غبار (val=${check_val:.4f} cap=${state.capital:.1f}) → محاولة بيع")
+            # ── محاولة بيع الغبار قبل إغلاق الصفقة ──
+            _dust_sold = False
+            try:
+                prec_qty = float(self.ex.exchange.amount_to_precision(state.symbol, qty * 0.99))
+                if prec_qty > 0:
+                    self.ex.exchange.create_market_sell_order(state.symbol, prec_qty)
+                    _log(f"[Monitor] 🧹 {state.symbol} غبار → بيع إجباري qty={prec_qty:.6f}")
+                    _dust_sold = True
+            except Exception as _de2:
+                _log(f"[Monitor] 🧹 {state.symbol} غبار → بيع فشل ({_de2})")
             if state.db_trade_id:
                 pnl_pct_d = (price - state.entry_price) / state.entry_price * 100 if state.entry_price else 0
                 pnl_usd_d = (price - state.entry_price) * qty if state.entry_price else 0
-                self.db.close_trade(state.db_trade_id, price, qty, "dust_cleanup", pnl_usd_d, pnl_pct_d)
+                close_r2 = "dust_sold" if _dust_sold else "dust_cleanup"
+                self.db.close_trade(state.db_trade_id, price, qty, close_r2, pnl_usd_d, pnl_pct_d)
             # cooldown 30 دقيقة بعد إغلاق الغبار لمنع إعادة الشراء الفورية
             self._closed_cooldown[state.symbol] = time.time()
             self.slots.release(state.symbol)
@@ -2895,11 +2906,23 @@ class TradeMonitor:
                 None, self.ex.fetch_coin_balance_usdt, state.symbol, price
             )
             if actual_val >= 0 and actual_val < 1.0:
-                _log(f"[Monitor] 🧹 SL {state.symbol} رصيد فعلي=${actual_val:.4f} < $1 → غبار، إغلاق بدون بيع")
+                # ── محاولة البيع حتى لو كانت القيمة < $1 (قد يقبله MEXC) ──
+                sell_qty = state.remaining_qty or state.filled_qty
+                _sold_dust = False
+                if sell_qty > 0:
+                    try:
+                        prec_qty = float(self.ex.exchange.amount_to_precision(state.symbol, sell_qty * 0.99))
+                        if prec_qty > 0:
+                            self.ex.exchange.create_market_sell_order(state.symbol, prec_qty)
+                            _log(f"[Monitor] 🧹 SL {state.symbol} غبار=${actual_val:.4f} → بيع إجباري qty={prec_qty:.6f}")
+                            _sold_dust = True
+                    except Exception as _de:
+                        _log(f"[Monitor] 🧹 SL {state.symbol} غبار=${actual_val:.4f} → لا يمكن البيع ({_de}), إغلاق بدون بيع")
                 if state.db_trade_id:
                     pnl_pct_sl = (price - state.entry_price) / state.entry_price * 100 if state.entry_price else 0
-                    pnl_usd_sl = (price - state.entry_price) * (state.remaining_qty or state.filled_qty) if state.entry_price else 0
-                    self.db.close_trade(state.db_trade_id, price, state.remaining_qty or state.filled_qty, "dust_cleanup", pnl_usd_sl, pnl_pct_sl)
+                    pnl_usd_sl = (price - state.entry_price) * sell_qty if state.entry_price else 0
+                    close_r = "dust_sold" if _sold_dust else "dust_cleanup"
+                    self.db.close_trade(state.db_trade_id, price, sell_qty, close_r, pnl_usd_sl, pnl_pct_sl)
                 self.slots.release(state.symbol)
                 return
             _log(f"[Monitor] 🛑 SL {state.symbol} price={price:.6g} sl={state.sl_price:.6g}")
@@ -3419,16 +3442,19 @@ class AutoHeal:
                             if isinstance(v, dict) and
                             (float(v.get("free", 0)) + float(v.get("used", 0))) > 0}
             db_symbols   = {t["symbol"] for t in db_trades}
-            # الصفقات المغلقة حديثاً كـ DUST — لا نُعيد تسجيلها
+            # الصفقات المغلقة حديثاً كـ DUST أو dust_cleanup — لا نُعيد تسجيلها
             dust_symbols: set = set()
             try:
                 dust_rows = self.db.execute(
-                    "SELECT DISTINCT symbol FROM trades WHERE strategy='DUST' "
-                    "AND closed_at > NOW() - INTERVAL '24 hours'",
+                    "SELECT DISTINCT symbol FROM trades WHERE "
+                    "(strategy='DUST' OR close_reason IN ('dust_cleanup','dust_sold','dust_unsellable','dead_coin_autoheal','heal_dust')) "
+                    "AND closed_at > NOW() - INTERVAL '6 hours' "
+                    "ORDER BY closed_at DESC",
                     fetch=True
                 )
                 if dust_rows:
                     dust_symbols = {r["symbol"] for r in dust_rows}
+                    _log(f"[AutoHeal] 🚫 رموز الغبار المحمية: {dust_symbols}")
             except Exception:
                 pass
 
@@ -3630,6 +3656,21 @@ class AutoHeal:
                 if val < cap_per_slot * 0.20:
                     continue
                 if sym in db_symbols or sym in dust_symbols or self.slots.get(sym):
+                    continue
+                # ── فحص إضافي: هل أُغلقت هذه العملة حديثاً (< 2 ساعة) بأي سبب؟ ──
+                try:
+                    recent_close = self.db.execute(
+                        "SELECT id FROM trades WHERE symbol=%s AND closed_at > NOW() - INTERVAL '2 hours' LIMIT 1",
+                        (sym,), fetch=True
+                    )
+                    if recent_close:
+                        _log(f"[AutoHeal] ⏳ {sym}: أُغلقت مؤخراً → لا نُعيد تسجيلها")
+                        continue
+                except Exception:
+                    pass
+                # ── فحص: هل القيمة الفعلية على البورصة كافية للتداول؟ ──
+                if val < 2.0:
+                    _log(f"[AutoHeal] 🚫 {sym}: قيمة=${val:.2f} < $2 → غبار، لا نُسجّل")
                     continue
                 entry_est = price
                 sl  = price * (1 - self.cfg.s1_sl_pct / 100)
