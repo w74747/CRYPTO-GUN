@@ -3558,8 +3558,7 @@ class AutoHeal:
                 dust_rows = self.db.execute(
                     "SELECT DISTINCT symbol FROM trades WHERE "
                     "(strategy='DUST' OR exit_type IN ('dust_cleanup','dust_sold','dust_unsellable','dead_coin_autoheal','heal_dust')) "
-                    "AND closed_at > NOW() - INTERVAL '6 hours' "
-                    "ORDER BY closed_at DESC",
+                    "AND closed_at > NOW() - INTERVAL '6 hours'",
                     fetch=True
                 )
                 if dust_rows:
