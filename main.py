@@ -2781,6 +2781,7 @@ class TradeMonitor:
                             _pnl = (_price_now - state.entry_price) / state.entry_price * 100 if state.entry_price else 0
                             self.db.close_trade(state.db_trade_id, _price_now, qty, "dust_cleanup",
                                                 (_price_now - state.entry_price) * qty if state.entry_price else 0, _pnl)
+                        await self._notify_close(state, _price_now, qty, "dust_cleanup", sold=False)
                         if state: self.slots.release(symbol)
                         continue
                     sell_result = await asyncio.get_event_loop().run_in_executor(
@@ -2804,6 +2805,8 @@ class TradeMonitor:
                             state.db_trade_id, price, qty, close_reason,
                             (price - state.entry_price) * qty if state.entry_price else 0, pnl
                         )
+                    await self._notify_close(state, price, qty, close_reason,
+                                             sold=(sell_result == True))
                     self.slots.release(symbol)
                     continue
                 elif action == "place_tp":
@@ -2884,6 +2887,7 @@ class TradeMonitor:
                 pnl_usd_d = (price - state.entry_price) * qty if state.entry_price else 0
                 close_r2 = "dust_sold" if _dust_sold else "dust_cleanup"
                 self.db.close_trade(state.db_trade_id, price, qty, close_r2, pnl_usd_d, pnl_pct_d)
+            await self._notify_close(state, price, qty, close_r2, sold=_dust_sold)
             # cooldown 30 دقيقة بعد إغلاق الغبار لمنع إعادة الشراء الفورية
             self._closed_cooldown[state.symbol] = time.time()
             self.slots.release(state.symbol)
@@ -2923,6 +2927,7 @@ class TradeMonitor:
                     pnl_usd_sl = (price - state.entry_price) * sell_qty if state.entry_price else 0
                     close_r = "dust_sold" if _sold_dust else "dust_cleanup"
                     self.db.close_trade(state.db_trade_id, price, sell_qty, close_r, pnl_usd_sl, pnl_pct_sl)
+                await self._notify_close(state, price, sell_qty, close_r, sold=_sold_dust)
                 self.slots.release(state.symbol)
                 return
             _log(f"[Monitor] 🛑 SL {state.symbol} price={price:.6g} sl={state.sl_price:.6g}")
@@ -3301,6 +3306,38 @@ class TradeMonitor:
             f"🛡 SL رُفع فوق TP1: <code>{new_sl:.6g}</code>", "review"
         )
 
+    async def _notify_close(self, state, price: float, qty: float, reason: str,
+                            sold: bool = True):
+        """إشعار موحّد لأي إغلاق لا يمر عبر _close_position (غبار، طوارئ...)"""
+        if not state:
+            return
+        try:
+            entry   = state.entry_price
+            pnl_pct = (price - entry) / entry * 100 if entry else 0
+            pnl_usd = (price - entry) * qty if entry else 0
+            if state.partial2_done or state.partial1_done:
+                emoji, title = "🏁", "إغلاق نهائي بعد TP1"
+            elif reason == "emergency_sl":
+                emoji, title = "🛑", "SL (بيع طوارئ)"
+            elif pnl_pct > 0:
+                emoji, title = "🎯", "إغلاق بربح"
+            else:
+                emoji, title = "🛑", "إغلاق بخسارة (SL)"
+            if sold:
+                note = ""
+            else:
+                note = ("\n⚠️ <b>أُغلقت في السجل فقط</b> — قيمتها أقل من $1 "
+                        "فلم يقبل MEXC البيع، والكمية ما زالت في المحفظة (غبار)")
+            await tg_send(self.cfg.telegram_token, self.cfg.telegram_chat_id,
+                f"{emoji} <b>{title} — {state.symbol}</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"📥 دخول: <code>{entry:.6g}</code> → 📤 خروج: <code>{price:.6g}</code>\n"
+                f"💰 PnL: <code>{pnl_pct:+.1f}% | ${pnl_usd:+.2f}</code>"
+                f"{note}", "trade_close"
+            )
+        except Exception as e:
+            _log(f"[Monitor] ⚠️ _notify_close {getattr(state,'symbol','?')}: {e}")
+
     async def _close_position(self, state: SlotState, price: float, reason: str):
         qty = state.remaining_qty if state.remaining_qty > 0 else state.filled_qty
         result = await asyncio.get_event_loop().run_in_executor(
@@ -3313,6 +3350,7 @@ class TradeMonitor:
                 pnl_pct = (price - state.entry_price) / state.entry_price * 100 if state.entry_price else 0
                 pnl_usd = (price - state.entry_price) * qty if state.entry_price else 0
                 self.db.close_trade(state.db_trade_id, price, qty, "dust_cleanup", pnl_usd, pnl_pct)
+            await self._notify_close(state, price, qty, "dust_cleanup", sold=False)
             self.slots.release(state.symbol)
             return
         if not result:
@@ -3415,6 +3453,11 @@ class TradeMonitor:
                             0, "reconcile_ghost", 0, 0
                         )
                         _log(f"[Reconcile] 🧹 {sym}: صفقة DB بدون رصيد (free={free_qty:.4f} used={used_qty:.4f}) → أُغلقت")
+                        await tg_send(self.cfg.telegram_token, self.cfg.telegram_chat_id,
+                            f"👻 <b>أُغلقت في السجل — {sym}</b>\n"
+                            f"━━━━━━━━━━━━━━━━━━━━\n"
+                            f"لم نجد رصيداً لها في المحفظة (بيعت خارج البوت أو عبر أوردر TP على MEXC).\n"
+                            f"النتيجة الفعلية غير معروفة — راجع سجل أوامر MEXC", "trade_close")
         except Exception as e:
             _log(f"[Reconcile] ⚠️ {e}")
 
