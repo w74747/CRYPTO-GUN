@@ -87,6 +87,8 @@ class Config:
     s3_gain_4h_min:     float = field(default_factory=lambda: float(os.environ.get("S3_GAIN_4H_MIN", "7.0")))
     s3_vol_spike:       float = field(default_factory=lambda: float(os.environ.get("S3_VOL_SPIKE", "2.0")))
     s3_rsi_max:         float = field(default_factory=lambda: float(os.environ.get("S3_RSI_MAX", "80")))
+    s3_rsi_cap:         float = field(default_factory=lambda: float(os.environ.get("S3_RSI_CAP", "74")))
+    s3_min_vol_ratio:   float = field(default_factory=lambda: float(os.environ.get("S3_MIN_VOL_RATIO", "1.0")))
     s3_partial1_pct:    float = field(default_factory=lambda: float(os.environ.get("S3_PARTIAL1_PCT", "8.0")))
     s3_partial2_pct:    float = field(default_factory=lambda: float(os.environ.get("S3_PARTIAL2_PCT", "15.0")))
     s3_partial1_ratio:  float = field(default_factory=lambda: float(os.environ.get("S3_PARTIAL1_RATIO", "0.30")))
@@ -2356,7 +2358,7 @@ class StrategyEngine:
         vol_ok_1h   = vol_ratio >= self.cfg.s3_vol_spike
         strong_gain = gain_1h >= (self.cfg.s3_gain_1h_min + 2.0)  # 5%
         gain_min = self.cfg.s3_gain_1h_min  # نفس العتبة للجميع — لا استثناء لـ SAFE_COINS
-        vol_ok_safe = vol_ok_1h or strong_gain  # نفس شرط الحجم للجميع
+        vol_ok_safe = (vol_ok_1h or strong_gain) and vol_ratio >= self.cfg.s3_min_vol_ratio
         if gain_1h >= gain_min and vol_ok_safe:
             if macd_bearish:
                 _log(f"[S3] {symbol} MACD هابط (hist={macd_h3:.4f}) — تخطي")
@@ -2381,7 +2383,7 @@ class StrategyEngine:
             vol_avg4h = float(df4h["vol"].iloc[-8:].mean())
             vr4h      = vol_4h / vol_avg4h if vol_avg4h > 0 else 0
             strong_4h = gain_4h >= (self.cfg.s3_gain_4h_min + 3.0)  # 10%
-            if gain_4h >= self.cfg.s3_gain_4h_min and (vr4h >= self.cfg.s3_vol_spike or strong_4h):
+            if gain_4h >= self.cfg.s3_gain_4h_min and (vr4h >= self.cfg.s3_vol_spike or strong_4h) and vr4h >= self.cfg.s3_min_vol_ratio:
                 _log(f"[S3] ✅ {symbol} 4H gain={gain_4h:.1f}% vol={vr4h:.1f}x RSI={rsi:.0f}")
                 return {"strategy": "S3", "rsi": rsi, "gain_pct": gain_4h,
                         "vol_ratio": vr4h, "price": price, "trigger": "4H"}
@@ -3404,10 +3406,16 @@ class TradeMonitor:
             emoji = "🏁"
             title = "Trailing Stop — إغلاق نهائي"
             partial_note = f"\n✅ TP1 سبق: 50% بيعت بربح مؤمَّن\n🔄 الـ 50% الباقية أُغلقت الآن"
+        elif reason == "max_time_exceeded":
+            emoji, title, partial_note = "⏰", "خروج زمني (48 ساعة)", ""
+        elif reason == "dead_momentum_24h":
+            emoji, title, partial_note = "🧠", "خروج — زخم ميت بعد 24 ساعة", ""
         elif reason == "smart_exit_dead_momentum":
             emoji = "🧠"
             title = "خروج ذكي — زخم ميت"
             partial_note = ""
+        elif reason == "sl" and abs(pnl_pct) < 0.3:
+            emoji, title, partial_note = "🛡", "SL عند التعادل (حماية)", ""
         elif pnl_pct > 0:
             emoji = "🎯"
             title = "TP"
@@ -5185,6 +5193,18 @@ class Orchestrator:
             if self.news.is_blocked(symbol):
                 _log(f"[News🔴] ⚠️ {symbol} عليها أخبار سلبية — تخطي")
                 return
+
+            # ── بوابة جودة S3: لا نشتري الارتفاعات الضعيفة الحجم ولا المتشبعة ──
+            # (تحليل 16 صفقة: كل الخاسرة الكبيرة دخلت بـ Vol×<0.8، وكل الرابحة بـ ≥1.0)
+            if signal.get("strategy") == "S3" and not force_new_listing:
+                _vr  = float(signal.get("vol_ratio") or 0)
+                _rsi = float(signal.get("rsi") or 0)
+                if _vr < self.cfg.s3_min_vol_ratio:
+                    _log(f"[QualityGate] 🚫 {symbol} S3 حجم ضعيف vol×{_vr:.1f} < {self.cfg.s3_min_vol_ratio:.1f} — تخطي")
+                    return
+                if _rsi > self.cfg.s3_rsi_cap:
+                    _log(f"[QualityGate] 🚫 {symbol} S3 متشبع RSI={_rsi:.0f} > {self.cfg.s3_rsi_cap:.0f} — تخطي")
+                    return
 
             # ── فلتر الوقت (Time-Based Quality Filter) ──
             # الأوقات الذهبية بتوقيت مسقط (UTC+4):
