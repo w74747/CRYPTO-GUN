@@ -3292,8 +3292,19 @@ class TradeMonitor:
             new_trail_sl = max(new_trail_sl, state.sl_price)
         else:
             # ─── بعد TP1: trailing ضيق + SL لا ينزل تحت التعادل ───
-            trail_pct = max(1.5, min(3.0, atr_pct * 1.0))
+            _tmin = float(os.environ.get("TRAIL_MIN_PCT", "1.5"))   # أقرب مسافة من القمة
+            _tmax = float(os.environ.get("TRAIL_MAX_PCT", "3.0"))   # أبعد مسافة من القمة
+            trail_pct = max(_tmin, min(_tmax, atr_pct * 1.0))
             new_trail_sl = state.highest_price * (1 - trail_pct / 100)
+            # ── حماية نسبة من الارتفاع: SL لا ينزل تحت (دخول + keep × (القمة − الدخول)) ──
+            # 70% بعد TP1، و80% بعد وصول القمة لـ TP2 — تُؤخذ الأعلى بين القاعدتين
+            _tp2_passed = state.partial2_done or (state.tp2_price > 0 and state.highest_price >= state.tp2_price)
+            _keep = float(os.environ.get("TRAIL_KEEP_RATIO_TP2", "0.8")) if _tp2_passed \
+                    else float(os.environ.get("TRAIL_KEEP_RATIO", "0.7"))
+            _keep = min(0.95, max(0.0, _keep))
+            if state.highest_price > state.entry_price:
+                new_trail_sl = max(new_trail_sl,
+                                   state.entry_price + _keep * (state.highest_price - state.entry_price))
             breakeven = state.entry_price * 1.001
             new_trail_sl = max(new_trail_sl, breakeven)
 
@@ -3366,25 +3377,26 @@ class TradeMonitor:
         )
 
     async def _on_tp2_reached(self, state: SlotState, price: float):
-        """TP2 مُحقَّق — بيع 50% من الكمية المتبقية + رفع SL فوق TP1"""
-        pnl_pct = (price - state.entry_price) / state.entry_price * 100
+        """TP2 وصل: لا بيع ثابت (TP2_SELL_RATIO=0)؛ يُشدّ الـ trailing إلى 80% من الارتفاع فقط"""
+        pnl_pct   = (price - state.entry_price) / state.entry_price * 100
         total_qty = state.remaining_qty if state.remaining_qty > 0 else state.filled_qty
-        sell_qty  = total_qty * 0.50   # بيع نصف ما تبقى
+        ratio     = min(0.9, max(0.0, float(os.environ.get("TP2_SELL_RATIO", "0"))))
+        sell_qty, realized_tp2 = 0.0, 0.0
 
-        result = await asyncio.get_event_loop().run_in_executor(
-            None, self.ex.market_sell, state.symbol, sell_qty
-        )
-        if not result or result == "dust":
-            _log(f"[Monitor] ⚠️ TP2 بيع جزئي {state.symbol} فشل ({result})")
-            # حتى لو فشل البيع، ارفع SL فوق TP1 على الأقل
-        else:
-            _log(f"[Monitor] 🎯🎯 TP2 {state.symbol} +{pnl_pct:.1f}% | بيع {sell_qty:.4f}")
+        if ratio > 0:
+            want = total_qty * ratio
+            result = await asyncio.get_event_loop().run_in_executor(
+                None, self.ex.market_sell, state.symbol, want
+            )
+            if result is True:
+                sell_qty = want
+                realized_tp2 = (price - state.entry_price) * sell_qty
+            else:
+                _log(f"[Monitor] ⚠️ TP2 بيع جزئي {state.symbol} فشل ({result})")
 
         remaining_after_tp2 = total_qty - sell_qty
-        realized_tp2 = (price - state.entry_price) * sell_qty if result is True else 0.0
-        # SL يرتفع لفوق TP1 — يضمن أن الـ 50% الأخيرة لن تنتهي بخسارة
+        # SL يرتفع فوق TP1 على الأقل؛ والـ trailing يتولى الباقي بنسبة حماية 80%
         new_sl = max(state.sl_price, state.tp1_price * 1.002)
-
         self.slots.update(state.symbol,
             partial2_done=True,
             remaining_qty=remaining_after_tp2,
@@ -3395,13 +3407,16 @@ class TradeMonitor:
         if state.db_trade_id:
             self.db.update_partial2(state.db_trade_id, remaining_after_tp2, new_sl, realized_tp2)
 
+        keep = float(os.environ.get("TRAIL_KEEP_RATIO_TP2", "0.8"))
+        sold_line = (f"💰 بيع {ratio*100:.0f}% بربح ${realized_tp2:+.2f}\n" if sell_qty > 0
+                     else "🚫 لا بيع عند TP2 — الكمية تتابع الارتفاع\n")
         await tg_send(self.cfg.telegram_token, self.cfg.telegram_chat_id,
             f"🎯🎯 <b>TP2 — {state.symbol}</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            f"✅ وصل +{pnl_pct:.1f}% — بيع 50% بربح\n"
-            f"💰 بُعت: {sell_qty:.4f} @ <code>{price:.6g}</code>\n"
-            f"🔄 المتبقي {remaining_after_tp2:.4f} يتابع Trailing\n"
-            f"🛡 SL رُفع فوق TP1: <code>{new_sl:.6g}</code>", "review"
+            f"✅ وصل +{pnl_pct:.1f}% @ <code>{price:.6g}</code>\n"
+            f"{sold_line}"
+            f"🔒 الـ trailing شُدّ: يحمي {keep*100:.0f}% من الارتفاع من القمة\n"
+            f"🛡 SL الأدنى: <code>{new_sl:.6g}</code>", "review"
         )
 
     async def _notify_close(self, state, price: float, qty: float, reason: str,
@@ -3471,18 +3486,22 @@ class TradeMonitor:
             self.db.close_trade(state.db_trade_id, price, qty, reason, pnl_usd, pnl_pct)
         self.slots.release(state.symbol)
 
+        _hi = max(state.highest_price, price)
+        _kept = (price - state.entry_price) / (_hi - state.entry_price) * 100 if _hi > state.entry_price else 0
+        peak_note = (f"\n📈 القمة: {_hi:.6g} → خروج: {price:.6g} (حُفظ {_kept:.0f}% من الارتفاع)"
+                     if state.partial1_done and _hi > state.entry_price else "")
         # ── صياغة الإشعار حسب السبب والنتيجة ──
         if state.partial2_done:
             emoji = "🏆"
             title = "Trailing Stop — إغلاق نهائي"
             partial_note = (f"\n✅ TP1 وTP2 سبقا — محقق ${state.realized_usd:+.2f}\n🏁 الباقي أُغلق الآن"
-                            f"\n💵 إجمالي الصفقة: ${pnl_usd + state.realized_usd:+.2f}")
+                            f"\n💵 إجمالي الصفقة: ${pnl_usd + state.realized_usd:+.2f}" + peak_note)
         elif state.partial1_done:
             # أُغلق بعد TP1 → دائماً ربح (trailing حمى نقطة التعادل)
             emoji = "🏁"
             title = "Trailing Stop — إغلاق نهائي"
             partial_note = (f"\n✅ TP1 سبق — محقق ${state.realized_usd:+.2f}\n🔄 الباقي أُغلق الآن"
-                            f"\n💵 إجمالي الصفقة: ${pnl_usd + state.realized_usd:+.2f}")
+                            f"\n💵 إجمالي الصفقة: ${pnl_usd + state.realized_usd:+.2f}" + peak_note)
         elif reason == "max_time_exceeded":
             emoji, title, partial_note = "⏰", "خروج زمني (48 ساعة)", ""
         elif reason == "dead_momentum_24h":
