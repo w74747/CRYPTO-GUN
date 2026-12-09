@@ -242,6 +242,7 @@ class TradeDB:
     );
     ALTER TABLE trades ADD COLUMN IF NOT EXISTS partial1_done BOOLEAN DEFAULT FALSE;
     ALTER TABLE trades ADD COLUMN IF NOT EXISTS partial2_done BOOLEAN DEFAULT FALSE;
+    ALTER TABLE trades ADD COLUMN IF NOT EXISTS realized_usd DOUBLE PRECISION DEFAULT 0;
     ALTER TABLE trades ADD COLUMN IF NOT EXISTS remaining_qty DOUBLE PRECISION DEFAULT 0;
     CREATE TABLE IF NOT EXISTS bot_cache (
         key     TEXT PRIMARY KEY,
@@ -385,7 +386,7 @@ class TradeDB:
                     exit_type: str, net_pnl_usd: float, net_pnl_pct: float):
         self.execute(
             """UPDATE trades SET closed_at=NOW(), exit_price=%s, exit_qty=%s,
-               exit_type=%s, net_pnl_usd=%s, net_pnl_pct=%s
+               exit_type=%s, net_pnl_usd=%s + COALESCE(realized_usd,0), net_pnl_pct=%s
                WHERE id=%s""",
             (exit_price, exit_qty, exit_type, net_pnl_usd, net_pnl_pct, trade_id),
         )
@@ -403,18 +404,22 @@ class TradeDB:
             (float(sl_price), float(tp1_price), trade_id)
         )
 
-    def update_partial1(self, trade_id: int, remaining_qty: float, new_sl: float):
-        """يُسجّل تحقيق TP1 الجزئي في DB — يمنع تكرار الإشعار بعد إعادة التشغيل"""
+    def update_partial1(self, trade_id: int, remaining_qty: float, new_sl: float,
+                        realized_usd: float = 0.0):
+        """يُسجّل تحقيق TP1 الجزئي في DB (مع الربح المحقق) — يمنع تكرار الإشعار بعد إعادة التشغيل"""
         self.execute(
-            "UPDATE trades SET partial1_done=TRUE, remaining_qty=%s, sl_price=%s WHERE id=%s",
-            (float(remaining_qty), float(new_sl), trade_id)
+            "UPDATE trades SET partial1_done=TRUE, remaining_qty=%s, sl_price=%s, "
+            "realized_usd=COALESCE(realized_usd,0)+%s WHERE id=%s",
+            (float(remaining_qty), float(new_sl), float(realized_usd), trade_id)
         )
 
-    def update_partial2(self, trade_id: int, remaining_qty: float, new_sl: float):
-        """يُسجّل تحقيق TP2 الجزئي في DB"""
+    def update_partial2(self, trade_id: int, remaining_qty: float, new_sl: float,
+                        realized_usd: float = 0.0):
+        """يُسجّل تحقيق TP2 الجزئي في DB (مع الربح المحقق)"""
         self.execute(
-            "UPDATE trades SET partial2_done=TRUE, remaining_qty=%s, sl_price=%s WHERE id=%s",
-            (float(remaining_qty), float(new_sl), trade_id)
+            "UPDATE trades SET partial2_done=TRUE, remaining_qty=%s, sl_price=%s, "
+            "realized_usd=COALESCE(realized_usd,0)+%s WHERE id=%s",
+            (float(remaining_qty), float(new_sl), float(realized_usd), trade_id)
         )
 
     # ── Watchlist ──
@@ -595,6 +600,7 @@ class SlotState:
     trailing_sl:   float         = 0.0
     partial1_done: bool          = False
     partial2_done: bool          = False
+    realized_usd:  float         = 0.0   # ربح محقق من البيع الجزئي (TP1/TP2)
     remaining_qty: float         = 0.0
     atr_pct:            float         = 0.0   # ATR% عند فتح الصفقة (للـ trailing)
     last_target_review: float         = 0.0   # آخر وقت مراجعة الأهداف (unix timestamp)
@@ -722,6 +728,8 @@ class Executor:
 
     def place_limit_sell(self, symbol: str, qty: float, price: float) -> Optional[str]:
         try:
+            # ── TP1 يبيع نسبة من الكمية فقط (TP1_SELL_RATIO، افتراضي 50%) والباقي يتابع TP2/Trailing ──
+            qty = qty * min(1.0, max(0.1, float(os.environ.get("TP1_SELL_RATIO", "0.5"))))
             # ── فحص الحد الأدنى لـ MEXC: 2 USDT ──
             if price > 0 and qty * price < 2.0:
                 _log(f"[Executor] place_limit_sell {symbol}: قيمة ${qty*price:.4f} < $2 — تخطي (أقل من الحد)")
@@ -2989,7 +2997,7 @@ class TradeMonitor:
             )
             if status in ("closed", "filled"):
                 _log(f"[Monitor] 🎯 TP1 {state.symbol}")
-                await self._on_tp1_filled(state, state.tp1_price)
+                await self._on_tp1_filled(state, state.tp1_price, from_order=True)
                 return
         elif not state.tp1_order_id and price >= state.tp1_price > 0 and not state.partial1_done:
             _log(f"[Monitor] 🎯 TP1 سعر {state.symbol}")
@@ -3232,6 +3240,8 @@ class TradeMonitor:
         if state.partial1_done:
             # المرحلة الثانية: trailing للباقي فقط — يتولاها _update_trailing
             return
+        if state.tp1_order_id:
+            return   # أوردر TP1 على البورصة هو من يتولى الهدف الأول
 
         # TP1 لم يُحقَّق بعد → لا شيء
         if price < state.tp1_price:
@@ -3296,26 +3306,63 @@ class TradeMonitor:
                 _log(f"[Monitor] 📈 Trailing {state.symbol} → SL={new_trail_sl:.6g} "
                      f"(قمة={state.highest_price:.6g} trail={trail_pct:.1f}%)")
 
-    async def _on_tp1_filled(self, state: SlotState, price: float):
-        """TP1 مُحقَّق — رفع SL للتعادل فقط، الكمية كاملة تتابع trailing"""
-        pnl_pct = (price - state.entry_price) / state.entry_price * 100
+    async def _on_tp1_filled(self, state: SlotState, price: float, from_order: bool = False):
+        """TP1 مُحقَّق — بيع نسبة (TP1_SELL_RATIO=50%) + SL للتعادل + الباقي يتابع TP2/Trailing"""
+        ratio     = min(1.0, max(0.1, float(os.environ.get("TP1_SELL_RATIO", "0.5"))))
+        total_qty = state.remaining_qty if state.remaining_qty > 0 else state.filled_qty
+        sold_qty, fill_price, sell_note = 0.0, price, ""
+
+        if from_order:
+            # الأوردر على MEXC تنفّذ — اقرأ الكمية وسعر التنفيذ الفعليين
+            try:
+                o = await asyncio.get_event_loop().run_in_executor(
+                    None, self.ex.exchange.fetch_order, state.tp1_order_id, state.symbol
+                )
+                sold_qty   = float(o.get("filled") or total_qty * ratio)
+                fill_price = float(o.get("average") or o.get("price") or price)
+            except Exception:
+                sold_qty = total_qty * ratio
+        else:
+            # لا يوجد أوردر على البورصة → بيع بالسوق للنسبة المحددة
+            want = total_qty * ratio
+            res = await asyncio.get_event_loop().run_in_executor(
+                None, self.ex.market_sell, state.symbol, want
+            )
+            if res is True:
+                sold_qty = want
+            else:
+                sell_note = "\n⚠️ تعذّر بيع جزء TP1 (قيمة صغيرة أو خطأ) — الكمية كاملة تتابع"
+                _log(f"[Monitor] ⚠️ TP1 بيع جزئي {state.symbol} فشل ({res})")
+
+        remaining    = max(total_qty - sold_qty, 0.0) if sold_qty > 0 else total_qty
+        realized     = (fill_price - state.entry_price) * sold_qty if sold_qty > 0 else 0.0
+        pnl_pct      = (fill_price - state.entry_price) / state.entry_price * 100
         breakeven_sl = state.entry_price * 1.001
         self.slots.update(state.symbol,
             partial1_done=True,
-            remaining_qty=state.filled_qty,
+            remaining_qty=remaining,
             sl_price=max(state.sl_price, breakeven_sl),
-            trailing_sl=max(state.trailing_sl, breakeven_sl)
+            trailing_sl=max(state.trailing_sl, breakeven_sl),
+            tp1_order_id="",
+            realized_usd=state.realized_usd + realized,
         )
         if state.db_trade_id:
-            self.db.update_partial1(state.db_trade_id, state.filled_qty, breakeven_sl)
+            self.db.update_partial1(state.db_trade_id, remaining, breakeven_sl, realized)
+            try:
+                self.db.update_tp1_order_id(state.db_trade_id, "")
+            except Exception:
+                pass
 
-        _log(f"[Monitor] 🎯 TP1 {state.symbol} +{pnl_pct:.1f}% | SL→تعادل | trailing يتابع")
+        _log(f"[Monitor] 🎯 TP1 {state.symbol} +{pnl_pct:.1f}% | بيع {sold_qty:.6g} ({ratio*100:.0f}%) "
+             f"محقق ${realized:+.2f} | SL→تعادل | الباقي {remaining:.6g} يتابع")
         await tg_send(self.cfg.telegram_token, self.cfg.telegram_chat_id,
             f"🎯 <b>TP1 — {state.symbol}</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            f"✅ وصل +{pnl_pct:.1f}% — SL رُفع للتعادل\n"
-            f"🔄 الكمية كاملة تتابع Trailing Stop\n"
-            f"🛡 لا خسارة ممكنة — SL فوق نقطة الدخول", "review"
+            f"✅ بيع {ratio*100:.0f}% عند <code>{fill_price:.6g}</code> (+{pnl_pct:.1f}%)\n"
+            f"💰 ربح محقق: <code>${realized:+.2f}</code>\n"
+            f"🛡 SL للباقي رُفع للتعادل: <code>{breakeven_sl:.6g}</code>\n"
+            f"🔄 الباقي يتابع نحو TP2 ثم Trailing — لا خسارة ممكنة على هذا الجزء"
+            f"{sell_note}", "trade_close"
         )
 
     async def _on_tp2_reached(self, state: SlotState, price: float):
@@ -3334,6 +3381,7 @@ class TradeMonitor:
             _log(f"[Monitor] 🎯🎯 TP2 {state.symbol} +{pnl_pct:.1f}% | بيع {sell_qty:.4f}")
 
         remaining_after_tp2 = total_qty - sell_qty
+        realized_tp2 = (price - state.entry_price) * sell_qty if result is True else 0.0
         # SL يرتفع لفوق TP1 — يضمن أن الـ 50% الأخيرة لن تنتهي بخسارة
         new_sl = max(state.sl_price, state.tp1_price * 1.002)
 
@@ -3341,10 +3389,11 @@ class TradeMonitor:
             partial2_done=True,
             remaining_qty=remaining_after_tp2,
             sl_price=new_sl,
-            trailing_sl=max(state.trailing_sl, new_sl)
+            trailing_sl=max(state.trailing_sl, new_sl),
+            realized_usd=state.realized_usd + realized_tp2,
         )
         if state.db_trade_id:
-            self.db.update_partial2(state.db_trade_id, remaining_after_tp2, new_sl)
+            self.db.update_partial2(state.db_trade_id, remaining_after_tp2, new_sl, realized_tp2)
 
         await tg_send(self.cfg.telegram_token, self.cfg.telegram_chat_id,
             f"🎯🎯 <b>TP2 — {state.symbol}</b>\n"
@@ -3426,12 +3475,14 @@ class TradeMonitor:
         if state.partial2_done:
             emoji = "🏆"
             title = "Trailing Stop — إغلاق نهائي"
-            partial_note = f"\n✅ TP1: 50% بيعت بربح\n✅ TP2: 25% بيعت بربح أعلى\n🏁 الـ 25% الأخيرة أُغلقت الآن"
+            partial_note = (f"\n✅ TP1 وTP2 سبقا — محقق ${state.realized_usd:+.2f}\n🏁 الباقي أُغلق الآن"
+                            f"\n💵 إجمالي الصفقة: ${pnl_usd + state.realized_usd:+.2f}")
         elif state.partial1_done:
             # أُغلق بعد TP1 → دائماً ربح (trailing حمى نقطة التعادل)
             emoji = "🏁"
             title = "Trailing Stop — إغلاق نهائي"
-            partial_note = f"\n✅ TP1 سبق: 50% بيعت بربح مؤمَّن\n🔄 الـ 50% الباقية أُغلقت الآن"
+            partial_note = (f"\n✅ TP1 سبق — محقق ${state.realized_usd:+.2f}\n🔄 الباقي أُغلق الآن"
+                            f"\n💵 إجمالي الصفقة: ${pnl_usd + state.realized_usd:+.2f}")
         elif reason == "max_time_exceeded":
             emoji, title, partial_note = "⏰", "خروج زمني (48 ساعة)", ""
         elif reason == "dead_momentum_24h":
@@ -3508,6 +3559,7 @@ class TradeMonitor:
                                     partial1_done=bool(t.get("partial1_done", False)),
                                     partial2_done=bool(t.get("partial2_done", False)),
                                     opened_at=(t["opened_at"].timestamp() if t.get("opened_at") else time.time()),
+                                    realized_usd=float(t.get("realized_usd") or 0),
                                 )
                                 self.slots.occupy(state)
                                 continue
@@ -3655,6 +3707,7 @@ class AutoHeal:
                     partial2_done=db_partial2,
                     # ✅ استرجع وقت الفتح الحقيقي — وإلا يُصفَّر عدّاد الـ48h عند كل إعادة تشغيل
                     opened_at=(t["opened_at"].timestamp() if t.get("opened_at") else time.time()),
+                    realized_usd=float(t.get("realized_usd") or 0),
                 )
                 self.slots.occupy(state)
                 actions.append(f"♻️ {sym}: استُرجع (${val:.2f} @ SL={sl:.6g} TP1={tp1:.6g})")
@@ -3662,7 +3715,7 @@ class AutoHeal:
                 # إعادة وضع TP1 order إذا لم يكن موجوداً
                 tp1_id = t.get("tp1_order_id", "") or ""
                 tp1_price = float(t.get("tp1_price", 0))
-                if not tp1_id and tp1_price > 0 and qty > 0:
+                if not tp1_id and tp1_price > 0 and qty > 0 and not db_partial1:
                     _log(f"[AutoHeal] 🔁 إعادة وضع TP1 لـ {sym} qty={qty:.6f} @ {tp1_price:.6g}")
                     try:
                         # ألغِ أي أوردرات بيع مفتوحة لهذا الرمز لتحرير الكمية المحجوزة
