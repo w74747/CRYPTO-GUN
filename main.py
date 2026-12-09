@@ -815,6 +815,24 @@ class Executor:
         except Exception:
             pass
 
+    def cancel_all_sells(self, symbol: str) -> int:
+        """يلغي كل أوردرات البيع المفتوحة للرمز لتحرير الكمية المحجوزة قبل البيع بالسوق"""
+        n = 0
+        try:
+            for o in (self.exchange.fetch_open_orders(symbol) or []):
+                if o.get("side") == "sell":
+                    try:
+                        self.exchange.cancel_order(str(o.get("id")), symbol)
+                        n += 1
+                    except Exception as ce:
+                        _log(f"[Executor] cancel sell {symbol}: {ce}")
+            if n:
+                _log(f"[Executor] 🧹 ألغيت {n} أوردر بيع مفتوح لـ {symbol} لتحرير الكمية")
+                time.sleep(0.5)
+        except Exception as e:
+            _log(f"[Executor] cancel_all_sells {symbol}: {e}")
+        return n
+
     def order_status(self, symbol: str, order_id: str) -> str:
         try:
             o = self.exchange.fetch_order(order_id, symbol)
@@ -2784,6 +2802,9 @@ class TradeMonitor:
                         await self._notify_close(state, _price_now, qty, "dust_cleanup", sold=False)
                         if state: self.slots.release(symbol)
                         continue
+                    await asyncio.get_event_loop().run_in_executor(
+                        None, self.ex.cancel_all_sells, symbol
+                    )
                     sell_result = await asyncio.get_event_loop().run_in_executor(
                         None, self.ex.market_sell, symbol, qty
                     )
@@ -3340,6 +3361,17 @@ class TradeMonitor:
 
     async def _close_position(self, state: SlotState, price: float, reason: str):
         qty = state.remaining_qty if state.remaining_qty > 0 else state.filled_qty
+        # ── حرّر الكمية المحجوزة في أوردر TP1 قبل البيع بالسوق (سبب فشل AVAX/HTX) ──
+        await asyncio.get_event_loop().run_in_executor(
+            None, self.ex.cancel_all_sells, state.symbol
+        )
+        if state.tp1_order_id:
+            self.slots.update(state.symbol, tp1_order_id="")
+            if state.db_trade_id:
+                try:
+                    self.db.update_tp1_order_id(state.db_trade_id, "")
+                except Exception:
+                    pass
         result = await asyncio.get_event_loop().run_in_executor(
             None, self.ex.market_sell, state.symbol, qty
         )
@@ -3441,6 +3473,7 @@ class TradeMonitor:
                                     highest_price=self.ex.live_price(sym),
                                     partial1_done=bool(t.get("partial1_done", False)),
                                     partial2_done=bool(t.get("partial2_done", False)),
+                                    opened_at=(t["opened_at"].timestamp() if t.get("opened_at") else time.time()),
                                 )
                                 self.slots.occupy(state)
                                 continue
@@ -3587,6 +3620,8 @@ class AutoHeal:
                     db_trade_id=t["id"], highest_price=price,
                     partial1_done=db_partial1,
                     partial2_done=db_partial2,
+                    # ✅ استرجع وقت الفتح الحقيقي — وإلا يُصفَّر عدّاد الـ48h عند كل إعادة تشغيل
+                    opened_at=(t["opened_at"].timestamp() if t.get("opened_at") else time.time()),
                 )
                 self.slots.occupy(state)
                 actions.append(f"♻️ {sym}: استُرجع (${val:.2f} @ SL={sl:.6g} TP1={tp1:.6g})")
