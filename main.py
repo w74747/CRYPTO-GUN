@@ -2865,6 +2865,18 @@ class TradeMonitor:
                 _log(f"[Monitor] ⚠️ {state.symbol}: {e}")
 
     async def _check_slot(self, state: SlotState):
+        """غلاف يمنع معالجة الصفقة نفسها بالتزامن أو بعد إغلاقها (كان يسبب إشعار إغلاق مزدوجاً)"""
+        if self.slots.get(state.symbol) is not state:
+            return                      # أُغلقت أو استُبدلت
+        if getattr(state, "_busy", False):
+            return                      # فحص آخر لنفس الصفقة قيد التنفيذ
+        state._busy = True
+        try:
+            await self._check_slot_inner(state)
+        finally:
+            state._busy = False
+
+    async def _check_slot_inner(self, state: SlotState):
         price = await asyncio.get_event_loop().run_in_executor(
             None, self.ex.live_price, state.symbol
         )
@@ -3356,6 +3368,7 @@ class TradeMonitor:
             trailing_sl=max(state.trailing_sl, breakeven_sl),
             tp1_order_id="",
             realized_usd=state.realized_usd + realized,
+            highest_price=max(state.highest_price, fill_price),
         )
         if state.db_trade_id:
             self.db.update_partial1(state.db_trade_id, remaining, breakeven_sl, realized)
@@ -3452,6 +3465,8 @@ class TradeMonitor:
             _log(f"[Monitor] ⚠️ _notify_close {getattr(state,'symbol','?')}: {e}")
 
     async def _close_position(self, state: SlotState, price: float, reason: str):
+        if self.slots.get(state.symbol) is None:
+            return   # أُغلقت بالفعل — لا إغلاق ولا إشعار ثانٍ
         qty = state.remaining_qty if state.remaining_qty > 0 else state.filled_qty
         # ── حرّر الكمية المحجوزة في أوردر TP1 قبل البيع بالسوق (سبب فشل AVAX/HTX) ──
         await asyncio.get_event_loop().run_in_executor(
