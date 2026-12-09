@@ -3523,16 +3523,16 @@ class AutoHeal:
             try:
                 dust_rows = self.db.execute(
                     "SELECT DISTINCT symbol FROM trades WHERE "
-                    "(strategy='DUST' OR close_reason IN ('dust_cleanup','dust_sold','dust_unsellable','dead_coin_autoheal','heal_dust')) "
+                    "(strategy='DUST' OR exit_type IN ('dust_cleanup','dust_sold','dust_unsellable','dead_coin_autoheal','heal_dust')) "
                     "AND closed_at > NOW() - INTERVAL '6 hours' "
                     "ORDER BY closed_at DESC",
                     fetch=True
                 )
                 if dust_rows:
                     dust_symbols = {r["symbol"] for r in dust_rows}
-                    _log(f"[AutoHeal] 🚫 رموز الغبار المحمية: {dust_symbols}")
-            except Exception:
-                pass
+                    _log(f"[AutoHeal] 🚫 رموز الغبار المحمية: {len(dust_symbols)} رمز")
+            except Exception as _dse:
+                _log(f"[AutoHeal] ❌ استعلام رموز الغبار فشل: {_dse}")
 
             for t in db_trades:
                 sym   = t["symbol"]
