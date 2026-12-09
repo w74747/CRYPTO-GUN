@@ -2885,6 +2885,31 @@ class TradeMonitor:
         # ── إغلاق الغبار: أقل من $1 مطلقاً، أو أقل من 20% من رأس المال (صفقة قديمة ميتة) ──
         cap_per_slot = self.cfg.capital_per_trade
         is_old_dust = (check_val < cap_per_slot * 0.20) and (state.capital > 0) and (check_val < state.capital * 0.25)
+        # ── أوردر TP1 تنفّذ بالكامل على MEXC؟ → هذا ربح محقق وليس غباراً ──
+        if (check_val < 1.0 or is_old_dust) and state.tp1_order_id:
+            try:
+                _o = await asyncio.get_event_loop().run_in_executor(
+                    None, self.ex.exchange.fetch_order, state.tp1_order_id, state.symbol
+                )
+                if str(_o.get("status")) in ("closed", "filled"):
+                    _fill  = float(_o.get("average") or _o.get("price") or price)
+                    _fqty  = float(_o.get("filled") or qty)
+                    _pp    = (_fill - state.entry_price) / state.entry_price * 100 if state.entry_price else 0
+                    _pu    = (_fill - state.entry_price) * _fqty if state.entry_price else 0
+                    _log(f"[Monitor] 🎯 {state.symbol} أوردر TP1 تنفّذ كاملاً @ {_fill:.6g} → ربح {_pp:+.1f}%")
+                    if state.db_trade_id:
+                        self.db.close_trade(state.db_trade_id, _fill, _fqty, "tp1_filled_full", _pu, _pp)
+                    await tg_send(self.cfg.telegram_token, self.cfg.telegram_chat_id,
+                        f"🎯 <b>TP1 تحقق — {state.symbol}</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━\n"
+                        f"📥 دخول: <code>{state.entry_price:.6g}</code> → 📤 بيع فعلي: <code>{_fill:.6g}</code>\n"
+                        f"💰 PnL: <code>{_pp:+.1f}% | ${_pu:+.2f}</code>\n"
+                        f"✅ نُفّذ أوردر TP1 على MEXC وبيعت الكمية كلها", "trade_close")
+                    self._closed_cooldown[state.symbol] = time.time()
+                    self.slots.release(state.symbol)
+                    return
+            except Exception as _fe:
+                _log(f"[Monitor] ⚠️ فحص أوردر TP1 {state.symbol}: {_fe}")
         if check_val < 1.0 or is_old_dust:
             # إلغاء أوردر TP1 المفتوح إن وُجد قبل إغلاق الصفقة
             if state.tp1_order_id:
