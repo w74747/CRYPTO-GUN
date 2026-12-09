@@ -89,6 +89,7 @@ class Config:
     s3_rsi_max:         float = field(default_factory=lambda: float(os.environ.get("S3_RSI_MAX", "80")))
     s3_rsi_cap:         float = field(default_factory=lambda: float(os.environ.get("S3_RSI_CAP", "74")))
     s3_min_vol_ratio:   float = field(default_factory=lambda: float(os.environ.get("S3_MIN_VOL_RATIO", "1.0")))
+    s3_fear_pause_max:  int   = field(default_factory=lambda: int(os.environ.get("S3_FEAR_PAUSE_MAX", "10")))  # 0 = تعطيل
     s3_partial1_pct:    float = field(default_factory=lambda: float(os.environ.get("S3_PARTIAL1_PCT", "8.0")))
     s3_partial2_pct:    float = field(default_factory=lambda: float(os.environ.get("S3_PARTIAL2_PCT", "15.0")))
     s3_partial1_ratio:  float = field(default_factory=lambda: float(os.environ.get("S3_PARTIAL1_RATIO", "0.30")))
@@ -5197,6 +5198,15 @@ class Orchestrator:
             # ── بوابة جودة S3: لا نشتري الارتفاعات الضعيفة الحجم ولا المتشبعة ──
             # (تحليل 16 صفقة: كل الخاسرة الكبيرة دخلت بـ Vol×<0.8، وكل الرابحة بـ ≥1.0)
             if signal.get("strategy") == "S3" and not force_new_listing:
+                # إيقاف مؤقت لصفقات S3 الجديدة عند الخوف الشديد (الصفقات المفتوحة لا تتأثر)
+                try:
+                    _fg = int(self.fear_greed.value)
+                    if (self.cfg.fear_greed_enabled and self.cfg.s3_fear_pause_max > 0
+                            and 0 <= _fg <= self.cfg.s3_fear_pause_max):
+                        _log(f"[QualityGate] 😱 {symbol} S3 موقوف — الخوف الشديد {_fg}/100 ≤ {self.cfg.s3_fear_pause_max}")
+                        return
+                except Exception:
+                    pass
                 _vr  = float(signal.get("vol_ratio") or 0)
                 _rsi = float(signal.get("rsi") or 0)
                 if _vr < self.cfg.s3_min_vol_ratio:
