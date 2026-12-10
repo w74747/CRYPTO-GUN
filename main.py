@@ -3049,8 +3049,9 @@ class StrategyEngine:
 
         if s == "S1":
             # RSI oversold: هدف أعلى لأن الارتداد قوي
-            tp1_pct = max(sl_pct * rr_min, atr_pct * 2.0)
-            tp2_pct = tp1_pct * 1.8
+            tp1_pct = max(sl_pct * rr_min, atr_pct * 1.5)
+            tp1_pct = max(3.0, min(6.0, tp1_pct))   # واقعي: 3%-6%
+            tp2_pct = tp1_pct * 1.6
             tp3_pct = tp2_pct * 1.3
 
         elif s == "S2":
@@ -5818,7 +5819,7 @@ class Orchestrator:
                     return
             if signal.get("strategy") == "S1" and not force_new_listing:
                 _vr1 = float(signal.get("vol_ratio") or 0)
-                _min1 = float(os.environ.get("S1_MIN_VOL_RATIO", "0.8"))
+                _min1 = float(os.environ.get("S1_MIN_VOL_RATIO", "1.2"))
                 if 0 < _vr1 < _min1:
                     _log(f"[QualityGate] 🚫 {symbol} S1 حجم ضعيف vol×{_vr1:.1f} < {_min1:.1f} — تخطي")
                     self._shadow(symbol, signal, "vol_s1")
