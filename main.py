@@ -3574,10 +3574,13 @@ class TradeMonitor:
                                 cap   = float(t.get("capital_usd", qty * self.ex.live_price(sym)))
                                 # فحص صحة SL/TP — إذا كانت مكسورة نُعيد حسابها من السعر الحالي
                                 cur_price = self.ex.live_price(sym)
+                                if 0 < cur_price < 1e-9:
+                                    _log(f"[Reconcile] 🚫 {sym}: سعر={cur_price:.3e} < 1e-9 — عملة ميتة، تخطي")
+                                    continue
                                 if entry > 0 and cur_price > 0:
                                     sl_pct  = abs(sl - entry) / entry if entry > 0 else 0
                                     tp1_pct = abs(tp1 - entry) / entry if entry > 0 else 0
-                                    if sl_pct < 0.001 or tp1_pct < 0.001 or sl >= entry or tp1 <= entry:
+                                    if (sl <= 0 or tp1 <= 0) or (not bool(t.get('partial1_done', False)) and (sl_pct < 0.001 or tp1_pct < 0.001 or sl >= entry or tp1 <= entry)):
                                         # SL/TP مكسورة → أعد الحساب من السعر الحالي
                                         sl  = cur_price * 0.97
                                         tp1 = cur_price * 1.03
@@ -3701,7 +3704,7 @@ class AutoHeal:
                 if entry > 0 and price > 0:
                     sl_pct  = abs(sl - entry) / entry if entry > 0 else 0
                     tp1_pct = abs(tp1 - entry) / entry if entry > 0 else 0
-                    if sl_pct < 0.001 or tp1_pct < 0.001 or sl >= entry or tp1 <= entry:
+                    if (sl <= 0 or tp1 <= 0) or (not bool(t.get('partial1_done', False)) and (sl_pct < 0.001 or tp1_pct < 0.001 or sl >= entry or tp1 <= entry)):
                         old_sl, old_tp1 = sl, tp1
                         sl  = price * (1 - self.cfg.s1_sl_pct / 100)
                         tp1 = price * (1 + self.cfg.s1_tp1_pct / 100)
@@ -3852,6 +3855,9 @@ class AutoHeal:
                                 _log(f"[AutoHeal] ⚠️ {sym}: غبار (${val:.3f}) < $1 — لا يمكن بيعه (MEXC)")
                     continue
                 if val < cap_per_slot * 0.20:
+                    continue
+                if 0 < price < 1e-9:
+                    _log(f"[AutoHeal] 🚫 {sym}: سعر={price:.3e} < 1e-9 — عملة ميتة، لا نُسجّل")
                     continue
                 if sym in db_symbols or sym in dust_symbols or self.slots.get(sym):
                     continue
@@ -5308,6 +5314,12 @@ class Orchestrator:
 
             # ── بوابة جودة S3: لا نشتري الارتفاعات الضعيفة الحجم ولا المتشبعة ──
             # (تحليل 16 صفقة: كل الخاسرة الكبيرة دخلت بـ Vol×<0.8، وكل الرابحة بـ ≥1.0)
+            if signal.get("strategy") == "S1" and not force_new_listing:
+                _vr1 = float(signal.get("vol_ratio") or 0)
+                _min1 = float(os.environ.get("S1_MIN_VOL_RATIO", "0.8"))
+                if 0 < _vr1 < _min1:
+                    _log(f"[QualityGate] 🚫 {symbol} S1 حجم ضعيف vol×{_vr1:.1f} < {_min1:.1f} — تخطي")
+                    return
             if signal.get("strategy") == "S3" and not force_new_listing:
                 # إيقاف مؤقت لصفقات S3 الجديدة عند الخوف الشديد (الصفقات المفتوحة لا تتأثر)
                 try:
