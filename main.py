@@ -2175,12 +2175,13 @@ class BTCTrendFilter:
 class EventFilter:
     """يمنع الدخول في عملات لديها حدث سلبي خلال 48 ساعة (فك قفل/إلغاء إدراج).
     يتطلب COINMARKETCAL_API_KEY (مجاني). بدونه يبقى معطلاً بلا أثر."""
-    URL = "https://api.coinmarketcal.com/v1/events"
+    URL = "https://api.coinmarketcal.com/v2/events"
     KEYWORDS = ("unlock", "delist", "vesting", "token release", "removal")
 
     def __init__(self):
         self._blocked: dict[str, str] = {}
         self._last = 0.0
+        self._logged_sample = False
 
     async def refresh(self, session):
         key = os.environ.get("COINMARKETCAL_API_KEY", "")
@@ -2188,27 +2189,43 @@ class EventFilter:
             return
         self._last = time.time()
         try:
-            now = datetime.datetime.utcnow()
-            params = {"max": 150, "dateRangeStart": now.strftime("%Y-%m-%d"),
-                      "dateRangeEnd": (now + datetime.timedelta(days=2)).strftime("%Y-%m-%d")}
-            async with session.get(self.URL, params=params,
+            async with session.get(self.URL, params={"limit": 100},
                                    headers={"x-api-key": key, "Accept": "application/json"},
                                    timeout=aiohttp.ClientTimeout(total=15)) as r:
                 if r.status != 200:
-                    _log(f"[Events] ⚠️ status={r.status}")
+                    _log(f"[Events] ⚠️ status={r.status} {(await r.text())[:120]}")
                     return
                 data = await r.json()
+            items = data if isinstance(data, list) else (
+                data.get("data") or data.get("events") or data.get("body") or data.get("items") or [])
+            if not self._logged_sample and items:
+                self._logged_sample = True
+                _log(f"[Events] 🔎 عينة: مفاتيح={list(items[0].keys())[:12]}")
+            now = datetime.datetime.utcnow()
             blocked = {}
-            for ev in data.get("body", []) or []:
-                title = ((ev.get("title") or {}).get("en") or "").lower()
-                if any(k in title for k in self.KEYWORDS):
-                    for c in ev.get("coins", []) or []:
-                        sym = (c.get("symbol") or "").upper()
-                        if sym:
-                            blocked[sym] = title[:60]
+            for ev in items:
+                t = ev.get("title")
+                title = (t.get("en") if isinstance(t, dict) else t) or ""
+                title = str(title).lower()
+                cats = " ".join(str((c.get("name") if isinstance(c, dict) else c) or "")
+                                for c in (ev.get("categories") or [])).lower()
+                if not any(k in title + " " + cats for k in self.KEYWORDS):
+                    continue
+                # التاريخ: نتجاهل ما هو بعد 48 ساعة أو قبل أمس
+                d = ev.get("date") or ev.get("dateEvent") or ev.get("date_event")
+                if d:
+                    try:
+                        dt = datetime.datetime.fromisoformat(str(d).replace("Z", "+00:00")).replace(tzinfo=None)
+                        if dt > now + datetime.timedelta(hours=48) or dt < now - datetime.timedelta(hours=24):
+                            continue
+                    except Exception:
+                        pass
+                for c in ev.get("coins", []) or []:
+                    sym = str((c.get("symbol") or c.get("ticker") or "") if isinstance(c, dict) else c).upper()
+                    if sym:
+                        blocked[sym] = title[:60]
             self._blocked = blocked
-            if blocked:
-                _log(f"[Events] 🗓 {len(blocked)} عملة عليها حدث سلبي قريب")
+            _log(f"[Events] 🗓 فُحص {len(items)} حدث — {len(blocked)} عملة عليها حدث سلبي قريب")
         except Exception as e:
             _log(f"[Events] ⚠️ {e}")
 
