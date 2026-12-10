@@ -5283,14 +5283,15 @@ class TelegramCommandHandler:
         rsi_1h = self.ex.calc_rsi(symbol, "1h")
         rsi_15 = self.ex.calc_rsi(symbol, "15m")
 
-        # حجم
+        # حجم: آخر شمعة 1h مقابل متوسط 24 شمعة سابقة (نفس منطق /check)
+        spike = 0.0
         try:
-            ticker   = self.ex.exchange.fetch_ticker(symbol)
-            vol_24h  = float(ticker.get("quoteVolume") or 0)
-            info     = ticker.get("info") or {}
-            vol_1h   = float(info.get("volume", 0) or 0)
-            avg_hourly = vol_24h / 24.0
-            spike    = vol_1h / avg_hourly if avg_hourly > 0 and vol_1h > 0 else 0
+            df = await asyncio.get_event_loop().run_in_executor(
+                None, self.ex.fetch_ohlcv, symbol, "1h", 30)
+            if df is not None and len(df) >= 10:
+                v = df["volume"].astype(float)
+                base = float(v.iloc[-25:-1].mean()) if len(v) >= 26 else float(v.iloc[:-1].mean())
+                spike = float(v.iloc[-1]) / base if base > 0 else 0.0
         except Exception:
             return
 
@@ -5314,7 +5315,12 @@ class TelegramCommandHandler:
 
         _log(f"[Watchlist] {symbol} RSI1h={rsi_1h} RSI15m={rsi_15} spike×{spike:.1f} OB={ob_ratio:.2f} score={score}")
 
-        if score >= 3:
+        _wl = getattr(self, "_wl_alert_ts", None)
+        if _wl is None:
+            _wl = self._wl_alert_ts = {}
+        # الحجم شرط إلزامي + تبريد 3 ساعات لمنع التكرار
+        if score >= 3 and vol_ok and time.time() - _wl.get(symbol, 0) > 3 * 3600:
+            _wl[symbol] = time.time()
             # ✅ الظروف تحسنت — أرسل تنبيهاً
             rsi_1h_str = f"{rsi_1h:.1f}" if isinstance(rsi_1h, float) else "—"
             rsi_15_str = f"{rsi_15:.1f}" if isinstance(rsi_15, float) else "—"
