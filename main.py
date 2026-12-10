@@ -5417,7 +5417,10 @@ class Orchestrator:
                 recent_count = self.db.execute(
                     """SELECT COUNT(*) as cnt FROM trades
                        WHERE symbol = %s
-                         AND opened_at >= NOW() - INTERVAL '24 hours'""",
+                         AND opened_at >= NOW() - INTERVAL '24 hours'
+                         AND strategy NOT IN ('DUST','RESTORED')
+                         AND COALESCE(exit_type,'') NOT LIKE 'dust%%'
+                         AND COALESCE(exit_type,'') NOT IN ('heal_dust','dead_coin_autoheal','reconcile_ghost')""",
                     (symbol,), fetch=True
                 )
                 cnt_24h = int((recent_count[0]["cnt"] if recent_count else 0))
@@ -6040,7 +6043,10 @@ class Orchestrator:
                                         _rc = self.db.execute(
                                             """SELECT COUNT(*) as cnt FROM trades
                                                WHERE symbol = %s
-                                                 AND opened_at >= NOW() - INTERVAL '24 hours'""",
+                                                 AND opened_at >= NOW() - INTERVAL '24 hours'
+                                                 AND strategy NOT IN ('DUST','RESTORED')
+                                                 AND COALESCE(exit_type,'') NOT LIKE 'dust%%'
+                                                 AND COALESCE(exit_type,'') NOT IN ('heal_dust','dead_coin_autoheal','reconcile_ghost')""",
                                             (sym,), fetch=True
                                         )
                                         _cnt = int((_rc[0]["cnt"] if _rc else 0))
