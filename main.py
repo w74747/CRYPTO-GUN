@@ -1005,11 +1005,25 @@ class Executor:
         """
         import urllib.request as _ureq, json as _j
         try:
-            # جلب بيانات 1h من Binance
-            url = "https://api.binance.com/api/v3/ticker?windowSize=1h"
-            req = _ureq.Request(url, headers={"User-Agent": "python-bot/1.0"})
-            with _ureq.urlopen(req, timeout=20) as resp:
-                data = _j.loads(resp.read())
+            # /ticker?windowSize=1h يتطلب symbols (بدونها 400) → نأخذ أعلى 200 زوج USDT سيولةً من 24h ثم ندفعها دفعات ≤100
+            def _get(u):
+                rq = _ureq.Request(u, headers={"User-Agent": "python-bot/1.0"})
+                with _ureq.urlopen(rq, timeout=20) as rp:
+                    return _j.loads(rp.read())
+            try:
+                _mk = set(self.exchange.markets.keys())
+            except Exception:
+                _mk = set()
+            t24 = _get("https://api.binance.com/api/v3/ticker/24hr")
+            cand = [x for x in t24 if x.get("symbol", "").endswith("USDT")
+                    and (not _mk or f"{x['symbol'][:-4]}/USDT" in _mk)]
+            cand.sort(key=lambda x: float(x.get("quoteVolume") or 0), reverse=True)
+            syms = [x["symbol"] for x in cand[:200]]
+            data = []
+            for k in range(0, len(syms), 100):
+                batch = _j.dumps(syms[k:k+100], separators=(",", ":"))
+                data += _get("https://api.binance.com/api/v3/ticker?windowSize=1h&symbols="
+                             + _ureq.quote(batch))
         except Exception as e:
             _log(f"[S6] Binance 1h فشل: {e}")
             return []
