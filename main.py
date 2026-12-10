@@ -2841,8 +2841,13 @@ class StrategyEngine:
             if price <= 0:
                 return None
             rsi = calc_rsi(df5["close"])
-            if rsi > 75:
-                _log(f"[S6] {symbol} RSI={rsi:.0f} متشبع — تخطي")
+            _s6_rsi = float(os.environ.get("S6_MAX_RSI", "65"))
+            if rsi > _s6_rsi:
+                _log(f"[S6] {symbol} RSI={rsi:.0f} > {_s6_rsi:.0f} — تخطي")
+                return None
+            _s6_gain = float(os.environ.get("S6_MIN_GAIN_1H", "4.0"))
+            if change_1h < _s6_gain:
+                _log(f"[S6] {symbol} ارتفاع 1h={change_1h:.1f}% < {_s6_gain:.1f}% — ضعيف، تخطي")
                 return None
             # السعر يرتفع في آخر شمعتين على الأقل
             last4 = df5["close"].iloc[-4:].values
@@ -2853,8 +2858,9 @@ class StrategyEngine:
             vol_avg = float(df5["vol"].iloc[-10:-1].mean()) if len(df5) >= 10 else 0
             vol_ratio = vol_now / vol_avg if vol_avg > 0 else 1.0
             # S6 أقل صرامة على الحجم (1.0+) لأن الحركة مبكرة
-            if vol_ratio < 1.0:
-                _log(f"[S6] {symbol} حجم منخفض جداً vol×{vol_ratio:.1f} — تخطي")
+            _s6_vol = float(os.environ.get("S6_MIN_VOL_RATIO", "2.0"))
+            if vol_ratio < _s6_vol:
+                _log(f"[S6] {symbol} حجم vol×{vol_ratio:.1f} < ×{_s6_vol:.1f} — تخطي")
                 return None
             # MACD على 5m — نرفض فقط إذا كان الهبوط حاداً (hist < -0.001)
             macd_l, macd_s, macd_h = calc_macd(df5["close"])
@@ -3071,10 +3077,10 @@ class StrategyEngine:
         elif s in ("S5", "S6"):
             # Top Gainer / Early Mover: زخم قوي من السوق → أهداف طموحة
             # TP1 يعادل ~نصف الحركة المحققة بالفعل، TP2 يستهدف استمرار الموجة
-            momentum_boost = min(2.5, 1.0 + (gain / 30) + (vol_r / 8))
-            tp1_pct = max(sl_pct * rr_min, atr_pct * 2.0 * momentum_boost)
-            tp1_pct = max(5.0, min(20.0, tp1_pct))   # حدود: 5%-20%
-            tp2_pct = tp1_pct * 2.5                   # TP2 أبعد بكثير
+            momentum_boost = min(1.5, 1.0 + (gain / 60) + (vol_r / 16))
+            tp1_pct = max(sl_pct * rr_min, atr_pct * 1.5 * momentum_boost)
+            tp1_pct = max(4.0, min(10.0, tp1_pct))   # واقعي: 4%-10% (كانت 5%-20% ولا تتحقق)
+            tp2_pct = tp1_pct * 1.8
             tp3_pct = tp2_pct * 1.5
 
         else:  # S3 Rocket
