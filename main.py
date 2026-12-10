@@ -5314,6 +5314,12 @@ class Orchestrator:
 
             # ── بوابة جودة S3: لا نشتري الارتفاعات الضعيفة الحجم ولا المتشبعة ──
             # (تحليل 16 صفقة: كل الخاسرة الكبيرة دخلت بـ Vol×<0.8، وكل الرابحة بـ ≥1.0)
+            if signal.get("strategy") in ("S2", "S4") and not force_new_listing:
+                _vr24 = float(signal.get("vol_ratio") or 0)
+                _min24 = float(os.environ.get("S24_MIN_VOL_RATIO", "1.0"))
+                if 0 < _vr24 < _min24:
+                    _log(f"[QualityGate] 🚫 {symbol} {signal.get('strategy')} حجم ضعيف vol×{_vr24:.1f} < {_min24:.1f} — تخطي")
+                    return
             if signal.get("strategy") == "S1" and not force_new_listing:
                 _vr1 = float(signal.get("vol_ratio") or 0)
                 _min1 = float(os.environ.get("S1_MIN_VOL_RATIO", "0.8"))
