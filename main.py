@@ -886,7 +886,7 @@ class Executor:
                        for s in _TOKENIZED_SUFFIXES)
 
         try:
-            tickers = self.exchange.fetch_tickers()
+            tickers = self.safe_fetch_tickers()
             self._tickers_cache = tickers  # حفظ صريح للـ cache
             gainers = []
             for symbol, t in tickers.items():
@@ -1099,7 +1099,7 @@ class Executor:
         try:
             cached = self._tickers_cache or {}
             if not cached:
-                cached = self.exchange.fetch_tickers()
+                cached = self.safe_fetch_tickers()
                 self._tickers_cache = cached
 
             anomalies = []
@@ -1161,7 +1161,7 @@ class Executor:
         try:
             cached = self._tickers_cache or {}
             if not cached:
-                cached = self.exchange.fetch_tickers()
+                cached = self.safe_fetch_tickers()
                 self._tickers_cache = cached
 
             candidates = []
@@ -1232,6 +1232,46 @@ class Executor:
         except Exception as e:
             _log(f"[NewListings] ❌ {e}")
             return []
+
+    def calc_rsi(self, symbol: str, tf: str = "1h", period: int = 14) -> float:
+        """RSI لعملة (كانت مفقودة فتعطلت قائمة المراقبة)"""
+        df = self.fetch_ohlcv(symbol, tf, limit=period + 30)
+        if df is None or len(df) < period + 2:
+            return 50.0
+        return calc_rsi(df["close"], period)
+
+    def safe_fetch_tickers(self, symbols=None) -> dict:
+        """fetch_tickers مع بديل خام عند فشل ccxt (خطأ safeMarket لـ METALUSDT)"""
+        try:
+            return self.exchange.fetch_tickers(symbols) if symbols else self.exchange.fetch_tickers()
+        except Exception as e:
+            try:
+                import urllib.request as _u, json as _j
+                rq = _u.Request("https://api.mexc.com/api/v3/ticker/24hr",
+                                headers={"User-Agent": "python-bot/1.0"})
+                with _u.urlopen(rq, timeout=15) as rp:
+                    raw = _j.loads(rp.read())
+                out = {}
+                for x in raw:
+                    sym = x.get("symbol", "")
+                    if not sym.endswith("USDT") or not sym.isascii():
+                        continue
+                    key = f"{sym[:-4]}/USDT"
+                    if symbols and key not in symbols:
+                        continue
+                    out[key] = {
+                        "symbol": key,
+                        "last": float(x.get("lastPrice") or 0),
+                        "percentage": float(x.get("priceChangePercent") or 0) * 100,  # MEXC تُرجعها كنسبة (0.012 = 1.2%)
+                        "quoteVolume": float(x.get("quoteVolume") or 0),
+                        "baseVolume": float(x.get("volume") or 0),
+                        "info": x,
+                    }
+                _log(f"[Tickers] ↩️ بديل خام MEXC ({len(out)} زوج) بعد خطأ ccxt: {str(e)[:60]}")
+                return out
+            except Exception as e2:
+                _log(f"[Tickers] ❌ فشل ccxt والبديل: {e2}")
+                raise e
 
     def check_liquidity(self, symbol: str, capital: float):
         """فحص السيولة: الفارق السعري وعمق الدفتر ضمن 1% — يفشل مفتوحاً عند الخطأ.
@@ -1423,6 +1463,10 @@ class AIAdvisor:
                         return "approve"
                     if "reject" in text:
                         return "reject"
+                else:
+                    self._ai_fail = getattr(self, "_ai_fail", 0) + 1
+                    if self._ai_fail <= 3 or self._ai_fail % 20 == 0:
+                        _log(f"[AI] ⚠️ DeepSeek status={r.status} — موافقة افتراضية (#{self._ai_fail}) {(await r.text())[:100]}")
         except Exception as e:
             _log(f"[AI] timeout/error: {e}")
         return "approve"
@@ -3870,6 +3914,8 @@ class AutoHeal:
                         # غبار < $1 ولا يمكن بيعه → محاولة تحويله لـ MX عبر MEXC Convert
                         converted = False
                         try:
+                            if time.time() < getattr(self, '_dust_conv_off_until', 0):
+                                raise RuntimeError('معطّل مؤقتاً')
                             # MEXC تدعم تحويل الغبار لـ MX عبر API الخاص
                             # نجرب /api/v3/capital/convert/dust
                             import urllib.request as _ur2, urllib.parse as _up2
@@ -3896,7 +3942,18 @@ class AutoHeal:
                                     actions.append(f"🔄 {base}: غبار→MX ({mx_got} MX)")
                                     converted = True
                         except Exception as conv_e:
-                            _log(f"[AutoHeal] ⚠️ تحويل غبار {base} لـ MX فشل: {conv_e}")
+                            if "معطّل مؤقتاً" not in str(conv_e):
+                                self._dust_conv_fails = getattr(self, '_dust_conv_fails', 0) + 1
+                                _body = ""
+                                try:
+                                    _body = conv_e.read().decode()[:150]
+                                except Exception:
+                                    pass
+                                _log(f"[AutoHeal] ⚠️ تحويل غبار {base} لـ MX فشل: {conv_e} {_body}")
+                                if self._dust_conv_fails >= 3:
+                                    self._dust_conv_off_until = time.time() + 6 * 3600
+                                    self._dust_conv_fails = 0
+                                    _log("[AutoHeal] ⏸ تحويل الغبار لـ MX معطّل 6 ساعات (يفشل باستمرار)")
 
                         if not converted:
                             try:
@@ -5842,7 +5899,7 @@ class Orchestrator:
                                         if s.replace("/USDT","") not in self.ex._geo_blocked]
                             if safe_syms:
                                 tickers_nf = await asyncio.get_event_loop().run_in_executor(
-                                    None, self.ex.exchange.fetch_tickers, safe_syms[:5]
+                                    None, self.ex.safe_fetch_tickers, safe_syms[:5]
                                 )
                                 top_coin = max(
                                     [(s, float(t.get("percentage") or 0))
@@ -5951,7 +6008,7 @@ class Orchestrator:
                             if safe_symbols:
                                 try:
                                     fetched = await asyncio.get_event_loop().run_in_executor(
-                                        None, self.ex.exchange.fetch_tickers, safe_symbols
+                                        None, self.ex.safe_fetch_tickers, safe_symbols
                                     )
                                     live_tickers = fetched or {}
                                 except Exception as et:
