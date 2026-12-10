@@ -1927,12 +1927,65 @@ class CryptoPanicFilter:
         self._bullish_coins:  set = set()  # عملات عليها أخبار إيجابية 🟢
         self._last_refresh: float = 0
 
+    RSS_FEEDS = (
+        "https://www.coindesk.com/arc/outboundfeeds/rss/",
+        "https://cointelegraph.com/rss",
+        "https://decrypt.co/feed",
+    )
+    NEG_WORDS = ("hack", "exploit", "delist", "lawsuit", "sues", "sec charges", "rug pull", "scam",
+                 "insolven", "bankrupt", "halts withdraw", "stolen", "drained", "breach", "fraud", "ban ")
+    NAME_MAP = {"bitcoin": "BTC", "ethereum": "ETH", "solana": "SOL", "ripple": "XRP", "dogecoin": "DOGE",
+                "cardano": "ADA", "polkadot": "DOT", "avalanche": "AVAX", "chainlink": "LINK",
+                "shiba": "SHIB", "pepe": "PEPE", "sui ": "SUI", "tron": "TRX", "litecoin": "LTC",
+                "toncoin": "TON", "near protocol": "NEAR", "aptos": "APT", "arbitrum": "ARB"}
+    STOP = {"SEC", "ETF", "CEO", "USD", "USA", "FBI", "DOJ", "NFT", "DEX", "CEX", "DAO", "ICO", "IPO", "FUD",
+            "CFTC", "EU", "UK", "AI", "US", "FED", "GDP", "CPI", "ATH", "DEFI", "WEB3", "API"}
+
+    def rss_enabled(self) -> bool:
+        return os.environ.get("NEWS_RSS_ENABLED", "true").lower() == "true"
+
+    async def _fetch_rss(self, session: aiohttp.ClientSession):
+        """بديل مجاني بلا مفتاح: عناوين RSS السلبية → عملات يُمنع الدخول فيها"""
+        import xml.etree.ElementTree as ET, re as _re
+        coins: set = set()
+        ok = 0
+        for url in self.RSS_FEEDS:
+            try:
+                async with session.get(url, headers={"User-Agent": "Mozilla/5.0"},
+                                       timeout=aiohttp.ClientTimeout(total=10)) as r:
+                    if r.status != 200:
+                        continue
+                    root = ET.fromstring(await r.text())
+                ok += 1
+                for it in root.iter("item"):
+                    title = (it.findtext("title") or "")
+                    low = title.lower() + " "
+                    if not any(w in low for w in self.NEG_WORDS):
+                        continue
+                    for name, sym in self.NAME_MAP.items():
+                        if name in low:
+                            coins.add(sym)
+                    for tok in _re.findall(r"\b[A-Z]{2,10}\b", title):
+                        if tok not in self.STOP:
+                            coins.add(tok)
+            except Exception as e:
+                _log(f"[NewsRSS] ⚠️ {url.split('/')[2]}: {str(e)[:60]}")
+        if ok:
+            self._negative_coins = coins
+            _log(f"[NewsRSS] 📰 {ok}/{len(self.RSS_FEEDS)} مصادر | {len(coins)} عملة بخبر سلبي"
+                 + (f": {', '.join(sorted(coins)[:8])}" if coins else ""))
+        else:
+            _log("[NewsRSS] ❌ كل مصادر RSS فشلت")
+
     async def refresh(self, session: aiohttp.ClientSession):
         """يحدث الأخبار كل 10 دقائق — سلبية وإيجابية"""
-        if not self.cfg.cryptopanic_enabled:
-            return
         now = time.time()
         if now - self._last_refresh < 600:
+            return
+        if self.rss_enabled():
+            self._last_refresh = now
+            await self._fetch_rss(session)
+        if not self.cfg.cryptopanic_enabled:
             return
         self._last_refresh = now
 
@@ -1974,7 +2027,7 @@ class CryptoPanicFilter:
 
     def is_blocked(self, symbol: str) -> bool:
         """يُعيد True إذا كانت العملة عليها أخبار سلبية"""
-        if not self.cfg.cryptopanic_enabled or not self.cfg.cryptopanic_block_negative:
+        if not (self.rss_enabled() or (self.cfg.cryptopanic_enabled and self.cfg.cryptopanic_block_negative)):
             return False
         base = symbol.split("/")[0].upper()
         return base in self._negative_coins
