@@ -5993,6 +5993,11 @@ class Orchestrator:
                     _log(f"[QualityGate] 👥 {symbol} Funding={_fr:.4f} ({self.deriv.source}) — شراء متزاحم — تخطي")
                     self._shadow(symbol, signal, "funding_crowded")
                     return
+                _oic = self.deriv.oi_change_1h(symbol)
+                if _oic <= -float(os.environ.get("OI_DROP_MAX_PCT", "6")):
+                    _log(f"[QualityGate] 📉 {symbol} الفائدة المفتوحة هبطت {_oic:.1f}% في ساعة — صعود ضعيف (تغطية مراكز) — تخطي")
+                    self._shadow(symbol, signal, "oi_drop")
+                    return
                 if self.btc_filter.regime_down and self.btc_filter.change_4h < -2.5:
                     _log(f"[QualityGate] 🐻 {symbol} BTC تحت EMA 4H/1D وهابط 4H={self.btc_filter.change_4h:+.1f}% — تخطي")
                     self._shadow(symbol, signal, "btc_regime")
