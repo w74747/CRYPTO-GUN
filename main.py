@@ -144,10 +144,6 @@ class Config:
     cryptopanic_block_negative: bool = True  # يمنع الدخول عند أخبار سلبية
     cryptopanic_bullish_signal: bool = field(default_factory=lambda: os.environ.get("CRYPTOPANIC_BULLISH", "true").lower() == "true")  # خبر إيجابي = إشارة شراء
 
-    # ── Whale Alert — رصد حركات الحيتان ──
-    whale_alert_enabled: bool = field(default_factory=lambda: os.environ.get("WHALE_ALERT_ENABLED", "true").lower() == "true")
-    whale_alert_api_key: str  = field(default_factory=lambda: os.environ.get("WHALE_ALERT_API_KEY", ""))
-    whale_alert_min_usd: float = field(default_factory=lambda: float(os.environ.get("WHALE_ALERT_MIN_USD", "1000000")))  # $1M+
 
     # ── CoinGecko Gainers (تحسين) ──
     coingecko_gainers_enabled: bool = field(default_factory=lambda: os.environ.get("COINGECKO_GAINERS_ENABLED", "true").lower() == "true")
@@ -243,6 +239,12 @@ class TradeDB:
     ALTER TABLE trades ADD COLUMN IF NOT EXISTS partial1_done BOOLEAN DEFAULT FALSE;
     ALTER TABLE trades ADD COLUMN IF NOT EXISTS partial2_done BOOLEAN DEFAULT FALSE;
     ALTER TABLE trades ADD COLUMN IF NOT EXISTS realized_usd DOUBLE PRECISION DEFAULT 0;
+    CREATE TABLE IF NOT EXISTS shadow_signals (
+        id SERIAL PRIMARY KEY,
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        symbol TEXT, strategy TEXT, reason TEXT,
+        price0 DOUBLE PRECISION, p1h DOUBLE PRECISION, p4h DOUBLE PRECISION
+    );
     ALTER TABLE trades ADD COLUMN IF NOT EXISTS remaining_qty DOUBLE PRECISION DEFAULT 0;
     CREATE TABLE IF NOT EXISTS bot_cache (
         key     TEXT PRIMARY KEY,
@@ -1205,6 +1207,31 @@ class Executor:
             _log(f"[NewListings] ❌ {e}")
             return []
 
+    def check_liquidity(self, symbol: str, capital: float):
+        """فحص السيولة: الفارق السعري وعمق الدفتر ضمن 1% — يفشل مفتوحاً عند الخطأ.
+        يُعيد (ok, reason, spread_pct)"""
+        try:
+            ob = self.exchange.fetch_order_book(symbol, 50)
+            bids, asks = ob.get("bids", []) or [], ob.get("asks", []) or []
+            if not bids or not asks:
+                return False, "دفتر الأوامر فارغ", 0.0
+            bid, ask = float(bids[0][0]), float(asks[0][0])
+            spread = (ask - bid) / ask * 100 if ask > 0 else 0.0
+            ask_depth = sum(float(p) * float(q) for p, q in asks if float(p) <= ask * 1.01)
+            bid_depth = sum(float(p) * float(q) for p, q in bids if float(p) >= bid * 0.99)
+            max_spread = float(os.environ.get("ENTRY_MAX_SPREAD_PCT", "0.8"))
+            am = float(os.environ.get("LIQ_ASK_MULT", "3"))
+            bm = float(os.environ.get("LIQ_BID_MULT", "2"))
+            if spread > max_spread:
+                return False, f"الفارق {spread:.2f}% > {max_spread:.1f}%", spread
+            if ask_depth < capital * am:
+                return False, f"عمق الشراء ${ask_depth:.0f} < ${capital*am:.0f}", spread
+            if bid_depth < capital * bm:
+                return False, f"عمق البيع ${bid_depth:.0f} < ${capital*bm:.0f} (الخروج صعب)", spread
+            return True, "", spread
+        except Exception:
+            return True, "", 0.0
+
     def get_orderbook_pressure(self, symbol: str, depth: int = 20) -> float:
         """
         يحسب نسبة ضغط الشراء/البيع من دفتر الأوامر.
@@ -1503,13 +1530,11 @@ class SignalAggregator:
     """
 
     def __init__(self, cfg: Config, ex: Executor, db: TradeDB,
-                 news: "CryptoPanicFilter" = None,
-                 whale: "WhaleAlertSignal" = None):
+                 news: "CryptoPanicFilter" = None):
         self.cfg   = cfg
         self.ex    = ex
         self.db    = db
         self.news  = news   # CryptoPanic للإشارات الإيجابية
-        self.whale = whale  # WhaleAlert للتراكم الضخم
 
         # الأولويات المرشحة (symbol → score)
         self._candidates: dict[str, float] = {}
@@ -1579,15 +1604,6 @@ class SignalAggregator:
                     candidates[mexc_sym] = candidates.get(mexc_sym, 0) + 8  # وزن عالٍ
                     _log(f"[News🟢] {mexc_sym}: خبر إيجابي → وزن +8")
 
-        # 6. Whale Alert — تراكم الحيتان = وزن عالٍ جداً
-        if self.whale and self.cfg.whale_alert_enabled:
-            whale_bases = self.whale.get_accumulating_symbols()
-            for base in whale_bases:
-                mexc_sym = f"{base}/USDT"
-                if mexc_sym in self.ex.exchange.markets:
-                    candidates[mexc_sym] = candidates.get(mexc_sym, 0) + 15  # وزن عالٍ جداً!
-                    _log(f"[Whale🐳] {mexc_sym}: تراكم ضخم → وزن +15")
-
         # 7. Small Cap Volume Spike — العملات الصغيرة المتحركة مبكراً
         small_cap_syms = []
         if self.cfg.small_cap_enabled:
@@ -1613,15 +1629,13 @@ class SignalAggregator:
         with self._lock:
             self._candidates = candidates
 
-        whale_count = len(self.whale.get_accumulating_symbols()) if self.whale else 0
         total = len(candidates)
         if total:
             _log(f"[SignalAgg] 📡 {total} مرشح | "
                  f"Gainers:{len(gainers) if self.cfg.top_gainers_enabled else 0} "
                  f"SmallCap:{len(small_cap_syms)} "
                  f"Trending:{len(self._trending_coins)} "
-                 f"New:{len(self._new_listings_seen)} "
-                 f"Whale:{whale_count}")
+                 f"New:{len(self._new_listings_seen)}")
 
     def get_priority_symbols(self) -> list[tuple[str, float]]:
         """يُعيد العملات مرتّبة حسب الأولوية (الأعلى score أولاً)"""
@@ -1819,6 +1833,12 @@ class FundingRateDetector:
     def get_rate(self, symbol: str) -> float:
         return self._cache.get(symbol, 0.0)
 
+    def is_crowded_long(self, symbol: str) -> bool:
+        """Funding موجب عالٍ = الجميع شراء = خطر انعكاس"""
+        if not self.cfg.funding_rate_enabled:
+            return False
+        return self._cache.get(symbol, 0.0) >= float(os.environ.get("FUNDING_CROWDED", "0.0008"))
+
 
 # ══════════════════════════════════════════════════════════════
 # CRYPTOPANIC NEWS FILTER — فلتر الأخبار السلبية
@@ -1898,79 +1918,6 @@ class CryptoPanicFilter:
 
     def get_bullish_symbols(self) -> set:
         """كل العملات ذات الأخبار الإيجابية"""
-        return self._bullish_coins.copy()
-
-
-# ══════════════════════════════════════════════════════════════
-# WHALE ALERT — رصد حركات الحيتان الكبيرة
-# ══════════════════════════════════════════════════════════════
-class WhaleAlertSignal:
-    """
-    يرصد حركات الحيتان ($1M+) عبر Whale Alert API.
-    حيتان تشتري = تراكم مبكر = فرصة شراء قبل الارتفاع.
-    مجاني: 10 طلبات/دقيقة (كافٍ للتحديث كل 5 دقائق).
-    API key مجاني من: https://whale-alert.io/account/register
-    """
-    BASE_URL = "https://api.whale-alert.io/v1/transactions"
-
-    def __init__(self, cfg: Config):
-        self.cfg = cfg
-        self._bullish_coins: set = set()  # عملات جرى تحريك ضخم فيها مؤخراً
-        self._last_refresh: float = 0
-        self._last_min_start: int = 0  # Unix timestamp آخر فحص
-
-    async def refresh(self, session: aiohttp.ClientSession):
-        """يتحقق من الحركات الضخمة كل 5 دقائق"""
-        if not self.cfg.whale_alert_enabled or not self.cfg.whale_alert_api_key:
-            return
-        now = time.time()
-        if now - self._last_refresh < 300:  # 5 دقائق
-            return
-        self._last_refresh = now
-
-        try:
-            start = int(now) - 300  # آخر 5 دقائق
-            params = {
-                "api_key": self.cfg.whale_alert_api_key,
-                "min_value": int(self.cfg.whale_alert_min_usd),
-                "start":     start,
-                "currency":  "usd",
-            }
-            async with session.get(
-                self.BASE_URL,
-                params=params,
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as r:
-                if r.status != 200:
-                    _log(f"[Whale🐳] ⚠️ status={r.status}")
-                    return
-                data = await r.json()
-                txns = data.get("transactions", []) or []
-                bullish: set = set()
-                for tx in txns:
-                    sym   = tx.get("symbol", "").upper()
-                    frm   = tx.get("from", {}).get("owner_type", "")
-                    to    = tx.get("to",   {}).get("owner_type", "")
-                    amount_usd = float(tx.get("amount_usd", 0))
-                    # حيتان تنقل لمحافظ خاصة (وليس للبورصات) = تراكم
-                    if sym and frm == "exchange" and to == "unknown" and amount_usd >= self.cfg.whale_alert_min_usd:
-                        bullish.add(sym)
-                        _log(f"[Whale🐳] 💰 {sym}: ${amount_usd/1e6:.1f}M خرج من البورصة → تراكم!")
-                    # نقل ضخم من محفظة خاصة لبورصة = بيع محتمل → تجاهل
-                self._bullish_coins = bullish
-                if bullish:
-                    _log(f"[Whale🐳] 🟢 عملات بتراكم ضخم: {', '.join(bullish)}")
-        except Exception as e:
-            _log(f"[Whale🐳] ⚠️ {e}")
-
-    def is_accumulating(self, symbol: str) -> bool:
-        """يُعيد True إذا كانت الحيتان تتراكم في العملة"""
-        if not self.cfg.whale_alert_enabled:
-            return False
-        base = symbol.split("/")[0].upper()
-        return base in self._bullish_coins
-
-    def get_accumulating_symbols(self) -> set:
         return self._bullish_coins.copy()
 
 
@@ -2118,6 +2065,7 @@ class BTCTrendFilter:
         self.ex = ex
         self._change_1h: float  = 0.0
         self._change_4h: float  = 0.0
+        self._regime_down: bool = False
         self._last_refresh: float = 0.0
         self._refresh_interval: float = 120.0  # دقيقتان
 
@@ -2139,6 +2087,17 @@ class BTCTrendFilter:
                 close_prev = float(df4h["close"].iloc[-2])
                 self._change_4h = (close_now - close_prev) / close_prev * 100
 
+            try:
+                d4 = self.ex.fetch_ohlcv("BTC/USDT", "4h", limit=60)
+                d1 = self.ex.fetch_ohlcv("BTC/USDT", "1d", limit=30)
+                down4 = down1 = False
+                if d4 is not None and len(d4) >= 50:
+                    down4 = float(d4["close"].iloc[-1]) < float(d4["close"].ewm(span=50, adjust=False).mean().iloc[-1])
+                if d1 is not None and len(d1) >= 21:
+                    down1 = float(d1["close"].iloc[-1]) < float(d1["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+                self._regime_down = down4 and down1
+            except Exception:
+                pass
             self._last_refresh = now
             if self._change_1h < -1.5:
                 trend = "🔴 هابط" if self._change_1h < -3.0 else "🟠 تحذير"
@@ -2171,10 +2130,64 @@ class BTCTrendFilter:
         BTC < -3%   → 0.0× (تجميد كامل)
         """
         c = self._change_1h
-        if c > 1.0:    return 1.1
-        if c > -1.5:   return 1.0
-        if c > -3.0:   return 0.7
-        return 0.0  # تجميد كامل
+        if c > 1.0:    m = 1.1
+        elif c > -1.5: m = 1.0
+        elif c > -3.0: m = 0.7
+        else:          return 0.0  # تجميد كامل
+        if self._regime_down:
+            m *= 0.8   # BTC تحت متوسط 4H و1D = اتجاه هابط أكبر
+        return m
+
+    @property
+    def regime_down(self) -> bool:
+        return self._regime_down
+
+
+# ══════════════════════════════════════════════════════════════
+# EVENT FILTER — فك القفل / الإلغاء / الحرق (CoinMarketCal)
+# ══════════════════════════════════════════════════════════════
+class EventFilter:
+    """يمنع الدخول في عملات لديها حدث سلبي خلال 48 ساعة (فك قفل/إلغاء إدراج).
+    يتطلب COINMARKETCAL_API_KEY (مجاني). بدونه يبقى معطلاً بلا أثر."""
+    URL = "https://developers.coinmarketcal.com/v1/events"
+    KEYWORDS = ("unlock", "delist", "vesting", "token release", "removal")
+
+    def __init__(self):
+        self._blocked: dict[str, str] = {}
+        self._last = 0.0
+
+    async def refresh(self, session):
+        key = os.environ.get("COINMARKETCAL_API_KEY", "")
+        if not key or time.time() - self._last < 3600:
+            return
+        self._last = time.time()
+        try:
+            now = datetime.datetime.utcnow()
+            params = {"max": 150, "dateRangeStart": now.strftime("%Y-%m-%d"),
+                      "dateRangeEnd": (now + datetime.timedelta(days=2)).strftime("%Y-%m-%d")}
+            async with session.get(self.URL, params=params,
+                                   headers={"x-api-key": key, "Accept": "application/json"},
+                                   timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status != 200:
+                    _log(f"[Events] ⚠️ status={r.status}")
+                    return
+                data = await r.json()
+            blocked = {}
+            for ev in data.get("body", []) or []:
+                title = ((ev.get("title") or {}).get("en") or "").lower()
+                if any(k in title for k in self.KEYWORDS):
+                    for c in ev.get("coins", []) or []:
+                        sym = (c.get("symbol") or "").upper()
+                        if sym:
+                            blocked[sym] = title[:60]
+            self._blocked = blocked
+            if blocked:
+                _log(f"[Events] 🗓 {len(blocked)} عملة عليها حدث سلبي قريب")
+        except Exception as e:
+            _log(f"[Events] ⚠️ {e}")
+
+    def reason(self, symbol: str) -> str:
+        return self._blocked.get(symbol.split("/")[0].upper(), "")
 
 
 # ══════════════════════════════════════════════════════════════
@@ -4164,6 +4177,27 @@ class TelegramCommandHandler:
                 _log(f"[TGCmd] /pnl error: {e}")
                 await self._send(session, chat_id, f"❌ خطأ: {e}")
 
+        elif cmd == "/shadow":
+            try:
+                rows = self.db.execute(
+                    "SELECT reason, COUNT(*) n, "
+                    "ROUND(AVG((p4h-price0)/price0*100)::numeric,2) a4, "
+                    "ROUND(100.0*AVG(CASE WHEN p4h>price0*1.03 THEN 1 ELSE 0 END)::numeric,0) up3, "
+                    "ROUND(100.0*AVG(CASE WHEN p4h<price0*0.97 THEN 1 ELSE 0 END)::numeric,0) dn3 "
+                    "FROM shadow_signals WHERE p4h IS NOT NULL AND price0>0 GROUP BY reason ORDER BY n DESC",
+                    fetch=True) or []
+                lines = ["👻 <b>الإشارات المرفوضة — ماذا حدث بعد 4 ساعات</b>\n━━━━━━━━━━━━━━━━━━━━"]
+                for r in rows:
+                    lines.append(f"• <b>{r['reason']}</b>: {r['n']} إشارة | متوسط {float(r['a4'] or 0):+.2f}% | "
+                                 f"ارتفعت>3%: {int(r['up3'] or 0)}% | هبطت>3%: {int(r['dn3'] or 0)}%")
+                if not rows:
+                    lines.append("لا بيانات بعد (تحتاج 4 ساعات على الأقل).")
+                else:
+                    lines.append("\nإذا كانت «هبطت» أكثر من «ارتفعت» فالبوابة تحمينا.")
+                await self._send(session, chat_id, "\n".join(lines))
+            except Exception as e:
+                await self._send(session, chat_id, f"❌ خطأ: {e}")
+
         elif cmd == "/strategies":
             try:
                 days = int(args[0]) if args else 14
@@ -4199,6 +4233,7 @@ class TelegramCommandHandler:
                 "/watchlist — قائمة العملات تحت المراقبة\n"
                 "/pnl — سجل كل الصفقات مع الأرباح والخسائر 💰\n"
                 "/strategies [أيام] — أداء كل استراتيجية\n"
+                "/shadow — هل كانت الإشارات المرفوضة رفضاً صحيحاً\n"
                 "/report — تقرير يومي فوري (أفضل 20 + مقارنة البوت)\n"
                 "/status — حالة هذا الشهر\n"
                 "/status N — إحصاءات آخر N يوم (مثال: /status 7)\n"
@@ -5116,12 +5151,13 @@ class Orchestrator:
         self.ai        = AIAdvisor(cfg)
         self.binance   = BinanceListingMonitor(cfg, self.ex)
         self.funding   = FundingRateDetector(cfg)
+        self.events    = EventFilter()
+        self._daily_cache = (0.0, 0.0)
         self.news      = CryptoPanicFilter(cfg)
         self.lunar     = LunarCrushSignal(cfg)
-        self.whale     = WhaleAlertSignal(cfg)
-        # SignalAggregator يحصل على مراجع CryptoPanic + Whale لدمج إشاراتها
+        # SignalAggregator يحصل على مراجع CryptoPanic لدمج إشاراتها
         self.signals   = SignalAggregator(cfg, self.ex, self.db,
-                                          news=self.news, whale=self.whale)
+                                          news=self.news)
         self.fear_greed = FearGreedIndex()
         self.btc_filter = BTCTrendFilter(self.ex)
         self.oi_monitor = OpenInterestMonitor()
@@ -5179,8 +5215,6 @@ class Orchestrator:
             sources.append("🔴🟢 News Signals")
         if self.cfg.lunarcrush_enabled:
             sources.append("🌙 LunarCrush")
-        if self.cfg.whale_alert_enabled and self.cfg.whale_alert_api_key:
-            sources.append("🐳 Whale Alert")
         if self.cfg.coingecko_gainers_enabled:
             sources.append("📈 CoinGecko Gainers")
         if self.cfg.small_cap_enabled:
@@ -5203,6 +5237,59 @@ class Orchestrator:
             f"Win: <code>{monthly['winrate']}%</code>"
         )
         await self._send_tg(text)
+
+    def _shadow(self, symbol: str, signal: dict, reason: str):
+        """يسجّل إشارة رُفضت لنقيس لاحقاً هل كان الرفض صحيحاً"""
+        try:
+            price = float(signal.get("price") or 0) or float(self.ex.live_price(symbol))
+            if price <= 0:
+                return
+            dup = self.db.execute(
+                "SELECT 1 FROM shadow_signals WHERE symbol=%s AND reason=%s "
+                "AND created_at > NOW() - INTERVAL '1 hour' LIMIT 1", (symbol, reason), fetch=True)
+            if dup:
+                return
+            self.db.execute(
+                "INSERT INTO shadow_signals (symbol,strategy,reason,price0) VALUES (%s,%s,%s,%s)",
+                (symbol, str(signal.get("strategy", "")), reason[:60], price))
+        except Exception:
+            pass
+
+    async def _shadow_update(self):
+        loop = asyncio.get_event_loop()
+        def work():
+            rows = self.db.execute(
+                "SELECT id, symbol, price0, created_at < NOW() - INTERVAL '4 hours' AS is4, p1h "
+                "FROM shadow_signals WHERE created_at > NOW() - INTERVAL '12 hours' AND "
+                "((p1h IS NULL AND created_at < NOW() - INTERVAL '1 hour') OR "
+                " (p4h IS NULL AND created_at < NOW() - INTERVAL '4 hours')) LIMIT 25", fetch=True) or []
+            for r in rows:
+                try:
+                    p = float(self.ex.live_price(r["symbol"]))
+                    if p <= 0:
+                        continue
+                    if r["is4"]:
+                        self.db.execute("UPDATE shadow_signals SET p4h=%s, p1h=COALESCE(p1h,%s) WHERE id=%s", (p, p, r["id"]))
+                    else:
+                        self.db.execute("UPDATE shadow_signals SET p1h=%s WHERE id=%s", (p, r["id"]))
+                except Exception:
+                    pass
+        await loop.run_in_executor(None, work)
+
+    def _daily_realized(self) -> float:
+        """صافي الصفقات المغلقة اليوم (يوم مسقط UTC+4)، يُخزَّن دقيقة"""
+        t, v = self._daily_cache
+        if time.time() - t < 60:
+            return v
+        rows = self.db.execute(
+            "SELECT COALESCE(SUM(net_pnl_usd),0) AS p FROM trades WHERE "
+            "closed_at >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Muscat') AT TIME ZONE 'Asia/Muscat' "
+            "AND net_pnl_usd IS NOT NULL AND strategy<>'DUST' "
+            "AND COALESCE(exit_type,'') NOT LIKE 'dust%%' AND COALESCE(exit_type,'') NOT IN ('heal_dust','dead_coin_autoheal')",
+            fetch=True)
+        v = float(rows[0]["p"]) if rows else 0.0
+        self._daily_cache = (time.time(), v)
+        return v
 
     async def _process_symbol(self, session: aiohttp.ClientSession,
                                symbol: str, capital: float,
@@ -5346,12 +5433,14 @@ class Orchestrator:
                 _min24 = float(os.environ.get("S24_MIN_VOL_RATIO", "1.0"))
                 if 0 < _vr24 < _min24:
                     _log(f"[QualityGate] 🚫 {symbol} {signal.get('strategy')} حجم ضعيف vol×{_vr24:.1f} < {_min24:.1f} — تخطي")
+                    self._shadow(symbol, signal, "vol_s24")
                     return
             if signal.get("strategy") == "S1" and not force_new_listing:
                 _vr1 = float(signal.get("vol_ratio") or 0)
                 _min1 = float(os.environ.get("S1_MIN_VOL_RATIO", "0.8"))
                 if 0 < _vr1 < _min1:
                     _log(f"[QualityGate] 🚫 {symbol} S1 حجم ضعيف vol×{_vr1:.1f} < {_min1:.1f} — تخطي")
+                    self._shadow(symbol, signal, "vol_s1")
                     return
             if signal.get("strategy") == "S3" and not force_new_listing:
                 # إيقاف مؤقت لصفقات S3 الجديدة عند الخوف الشديد (الصفقات المفتوحة لا تتأثر)
@@ -5360,6 +5449,7 @@ class Orchestrator:
                     if (self.cfg.fear_greed_enabled and self.cfg.s3_fear_pause_max > 0
                             and 0 <= _fg <= self.cfg.s3_fear_pause_max):
                         _log(f"[QualityGate] 😱 {symbol} S3 موقوف — الخوف الشديد {_fg}/100 ≤ {self.cfg.s3_fear_pause_max}")
+                        self._shadow(symbol, signal, "fear_s3")
                         return
                 except Exception:
                     pass
@@ -5367,9 +5457,11 @@ class Orchestrator:
                 _rsi = float(signal.get("rsi") or 0)
                 if _vr < self.cfg.s3_min_vol_ratio:
                     _log(f"[QualityGate] 🚫 {symbol} S3 حجم ضعيف vol×{_vr:.1f} < {self.cfg.s3_min_vol_ratio:.1f} — تخطي")
+                    self._shadow(symbol, signal, "vol_s3")
                     return
                 if _rsi > self.cfg.s3_rsi_cap:
                     _log(f"[QualityGate] 🚫 {symbol} S3 متشبع RSI={_rsi:.0f} > {self.cfg.s3_rsi_cap:.0f} — تخطي")
+                    self._shadow(symbol, signal, "rsi_s3")
                     return
 
             # ── فلتر الوقت (Time-Based Quality Filter) ──
@@ -5444,11 +5536,6 @@ class Orchestrator:
                 _log(f"[News🟢] 🔥 {symbol} خبر إيجابي — نقاط إضافية!")
                 signal["news_bullish"] = True
 
-            # Whale Alert — تراكم الحيتان = boost قوي جداً
-            if self.whale.is_accumulating(symbol):
-                _log(f"[Whale🐳] 💰 {symbol} تراكم ضخم للحيتان — نقاط إضافية!")
-                signal["whale_accumulating"] = True
-
             # Order Book Pressure — فلتر إضافي (يُتجاوز لـ SAFE_COINS)
             _SAFE_SET = {s.replace("/USDT","") for s in self.ex.SAFE_COINS}
             _is_safe_coin = symbol.replace("/USDT","") in _SAFE_SET
@@ -5513,6 +5600,42 @@ class Orchestrator:
                 except Exception:
                     pass
 
+            # ── قاطع الخسارة اليومي ──
+            if not force_new_listing:
+                _dl = float(os.environ.get("DAILY_LOSS_LIMIT_USD", "4.0"))
+                if _dl > 0:
+                    _dp = await asyncio.get_event_loop().run_in_executor(None, self._daily_realized)
+                    if _dp <= -_dl:
+                        _log(f"[CircuitBreaker] ⛔ {symbol} خسارة اليوم ${_dp:.2f} ≤ -${_dl:.1f} — لا دخول جديد اليوم")
+                        return
+
+            # ── حدث سلبي قريب (فك قفل/إلغاء إدراج) ──
+            _ev = self.events.reason(symbol)
+            if _ev and not force_new_listing:
+                _log(f"[QualityGate] 🗓 {symbol} حدث سلبي قريب: {_ev} — تخطي")
+                self._shadow(symbol, signal, "event")
+                return
+
+            # ── زخم متزاحم (Funding مرتفع) + اتجاه BTC الهابط ──
+            if signal.get("strategy") in ("S3", "S5", "S6") and not force_new_listing:
+                if self.funding.is_crowded_long(symbol):
+                    _log(f"[QualityGate] 👥 {symbol} Funding={self.funding.get_rate(symbol):.4f} — شراء متزاحم — تخطي")
+                    self._shadow(symbol, signal, "funding_crowded")
+                    return
+                if self.btc_filter.regime_down and self.btc_filter.change_4h < -2.5:
+                    _log(f"[QualityGate] 🐻 {symbol} BTC تحت EMA 4H/1D وهابط 4H={self.btc_filter.change_4h:+.1f}% — تخطي")
+                    self._shadow(symbol, signal, "btc_regime")
+                    return
+
+            # ── فحص السيولة (الفارق + عمق الدفتر) ──
+            if not force_new_listing:
+                _liq_ok, _liq_why, _sp = await asyncio.get_event_loop().run_in_executor(
+                    None, self.ex.check_liquidity, symbol, capital)
+                if not _liq_ok:
+                    _log(f"[QualityGate] 💧 {symbol} سيولة ضعيفة: {_liq_why} — تخطي")
+                    self._shadow(symbol, signal, "liquidity")
+                    return
+
             # ── بوابة التذبذب: وقف الخسارة محدود بـ 6%، فلا ندخل عملة تذبذبها (ATR) أكبر منه بكثير ──
             # (XEF: ATR=10.3% وSL=6% → خسرت -10.4% بقفزة تحت الوقف)
             if not force_new_listing:
@@ -5524,6 +5647,7 @@ class Orchestrator:
                     if _atr_gate > _atr_max:
                         _log(f"[QualityGate] 🌪 {symbol} ATR={_atr_gate:.1f}% > {_atr_max:.0f}% — "
                              f"الوقف لا يحمي من هذا التذبذب — تخطي")
+                        self._shadow(symbol, signal, "atr")
                         return
                 except Exception as _ae:
                     _log(f"[QualityGate] ATR {symbol}: {_ae}")
@@ -5588,7 +5712,6 @@ class Orchestrator:
             if signal.get("oi_warning"):        boosts.append("⚠️ OI↑ Liquidation Risk")
             if signal_source == "binance_listing": boosts.append("📢 Binance Listed!")
             if signal.get("news_bullish"):         boosts.append("🟢 خبر إيجابي")
-            if signal.get("whale_accumulating"):   boosts.append("🐳 Whale Accumulation")
             boost_note = (" | " + " + ".join(boosts)) if boosts else ""
             src_tag = f" [{signal_source}]" if signal_source != "scan" else ""
             fg_line = f"🌡 F&G: {self.fear_greed.value}/100 {self.fear_greed.label} | BTC 1H: {self.btc_filter.change_1h:+.1f}%\n" if self.cfg.fear_greed_enabled else ""
@@ -5719,6 +5842,12 @@ class Orchestrator:
                     except Exception as e:
                         _log(f"[Binance📢] ⚠️ {e}")
 
+                    try:
+                        await self.events.refresh(session)
+                        await self._shadow_update()
+                    except Exception as e:
+                        _log(f"[Events/Shadow] ⚠️ {e}")
+
                     # تحديث Funding Rate
                     try:
                         await self.funding.refresh(session)
@@ -5736,12 +5865,6 @@ class Orchestrator:
                         await self.lunar.refresh(session)
                     except Exception as e:
                         _log(f"[LunarCrush] ⚠️ {e}")
-
-                    # تحديث Whale Alert — رصد تراكم الحيتان
-                    try:
-                        await self.whale.refresh(session)
-                    except Exception as e:
-                        _log(f"[Whale🐳] ⚠️ {e}")
 
                     # تحديث Fear & Greed Index
                     if self.cfg.fear_greed_enabled:
