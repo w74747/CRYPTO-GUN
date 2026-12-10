@@ -1984,6 +1984,7 @@ class CryptoPanicFilter:
                 _log(f"[NewsRSS] ⚠️ {url.split('/')[2]}: {str(e)[:60]}")
         if ok:
             HEALTH.ok("أخبار RSS")
+            coins -= {"BTC", "ETH"}   # أخبار الكبار تخص السوق كله ولا تمنع عملة بعينها
             self._negative_coins = coins
             _log(f"[NewsRSS] 📰 {ok}/{len(self.RSS_FEEDS)} مصادر | {len(coins)} عملة بخبر سلبي"
                  + (f": {', '.join(sorted(coins)[:8])}" if coins else ""))
