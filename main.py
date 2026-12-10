@@ -5468,6 +5468,21 @@ class Orchestrator:
                 except Exception:
                     pass
 
+            # ── بوابة التذبذب: وقف الخسارة محدود بـ 6%، فلا ندخل عملة تذبذبها (ATR) أكبر منه بكثير ──
+            # (XEF: ATR=10.3% وSL=6% → خسرت -10.4% بقفزة تحت الوقف)
+            if not force_new_listing:
+                try:
+                    _atr_gate = await asyncio.get_event_loop().run_in_executor(
+                        None, self.strategy._calc_atr, symbol, "1h", 14
+                    )
+                    _atr_max = float(os.environ.get("ENTRY_MAX_ATR_PCT", "8.0"))
+                    if _atr_gate > _atr_max:
+                        _log(f"[QualityGate] 🌪 {symbol} ATR={_atr_gate:.1f}% > {_atr_max:.0f}% — "
+                             f"الوقف لا يحمي من هذا التذبذب — تخطي")
+                        return
+                except Exception as _ae:
+                    _log(f"[QualityGate] ATR {symbol}: {_ae}")
+
             # تنفيذ الشراء
             result = await asyncio.get_event_loop().run_in_executor(
                 None, self.ex.market_buy, symbol, capital
@@ -5847,6 +5862,10 @@ class Orchestrator:
                             for g in s5_gainers:
                                 if not self.slots.can_open(g["symbol"], balance):
                                     break
+                                _s5_cap = float(os.environ.get("S5_MAX_GAIN_PCT", "60"))
+                                if g["change_pct"] > _s5_cap:
+                                    _log(f"[QualityGate] 🚀 {g['symbol']} S5 +{g['change_pct']:.0f}% > {_s5_cap:.0f}% — انفجار سعري — تخطي")
+                                    continue
                                 _log(f"[S5] 🚀 {g['symbol']} +{g['change_pct']:.1f}% — فحص إشارة...")
                                 await self._process_symbol(
                                     session, g["symbol"], capital,
