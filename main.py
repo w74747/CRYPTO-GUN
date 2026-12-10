@@ -5878,6 +5878,32 @@ class Orchestrator:
                                 if g["change_pct"] > _s5_cap:
                                     _log(f"[QualityGate] 🚀 {g['symbol']} S5 +{g['change_pct']:.0f}% > {_s5_cap:.0f}% — انفجار سعري — تخطي")
                                     continue
+                                # ── إيقاف S5 عند الخوف الشديد ──
+                                try:
+                                    _s5_fp = int(os.environ.get("S5_FEAR_PAUSE_MAX", "10"))
+                                    _fg5 = int(self.fear_greed.value)
+                                    if _s5_fp > 0 and self.cfg.fear_greed_enabled and 0 <= _fg5 <= _s5_fp:
+                                        _log(f"[QualityGate] 😱 S5 موقوف — الخوف الشديد {_fg5}/100 ≤ {_s5_fp}")
+                                        break
+                                except Exception:
+                                    pass
+                                # ── الدخول بعد أول تراجع، لا على القمة ──
+                                _pb = float(os.environ.get("S5_PULLBACK_PCT", "1.5"))
+                                if _pb > 0:
+                                    try:
+                                        _df5 = await asyncio.get_event_loop().run_in_executor(
+                                            None, self.ex.fetch_ohlcv, g["symbol"], "5m", 14)
+                                        if _df5 is not None and len(_df5) >= 6:
+                                            _hi = float(_df5["high"].iloc[:-1].max())
+                                            _cur = float(_df5["close"].iloc[-1])
+                                            _last = _df5.iloc[-2]
+                                            _pull = (_hi - _cur) / _hi * 100 if _hi > 0 else 0
+                                            _bounce = float(_last["close"]) >= float(_last["open"])
+                                            if _pull < _pb or not _bounce:
+                                                _log(f"[QualityGate] ⏳ {g['symbol']} S5 على القمة (تراجع {_pull:.1f}% < {_pb:.1f}% أو لا ارتداد) — انتظار")
+                                                continue
+                                    except Exception as _pe:
+                                        _log(f"[QualityGate] ⚠️ فحص تراجع S5 {g['symbol']}: {_pe}")
                                 _log(f"[S5] 🚀 {g['symbol']} +{g['change_pct']:.1f}% — فحص إشارة...")
                                 await self._process_symbol(
                                     session, g["symbol"], capital,
