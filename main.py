@@ -1018,7 +1018,8 @@ class Executor:
             cand = [x for x in t24 if x.get("symbol", "").endswith("USDT")
                     and (not _mk or f"{x['symbol'][:-4]}/USDT" in _mk)]
             cand.sort(key=lambda x: float(x.get("quoteVolume") or 0), reverse=True)
-            syms = [x["symbol"] for x in cand[:200]]
+            import re as _re
+            syms = [x["symbol"] for x in cand if _re.fullmatch(r"[A-Z0-9_.\-]{1,50}", x["symbol"])][:200]
             data = []
             _errs = 0
             for k in range(0, len(syms), 40):
