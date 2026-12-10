@@ -4164,6 +4164,32 @@ class TelegramCommandHandler:
                 _log(f"[TGCmd] /pnl error: {e}")
                 await self._send(session, chat_id, f"❌ خطأ: {e}")
 
+        elif cmd == "/strategies":
+            try:
+                days = int(args[0]) if args else 14
+                rows = self.db.execute(
+                    "SELECT strategy, COUNT(*) n, "
+                    "SUM(CASE WHEN net_pnl_usd>0 THEN 1 ELSE 0 END) w, "
+                    "ROUND(SUM(net_pnl_usd)::numeric,2) pnl, "
+                    "ROUND(AVG(net_pnl_pct)::numeric,2) avgp "
+                    "FROM trades WHERE closed_at > NOW() - (%s || ' days')::interval "
+                    "AND strategy NOT IN ('DUST') AND net_pnl_usd IS NOT NULL "
+                    "AND COALESCE(exit_type,'') NOT LIKE 'dust%%' AND COALESCE(exit_type,'') NOT IN ('heal_dust','dead_coin_autoheal') "
+                    "GROUP BY strategy ORDER BY SUM(net_pnl_usd) DESC",
+                    (str(days),), fetch=True) or []
+                lines = [f"📊 <b>أداء الاستراتيجيات — آخر {days} يوم</b>\n━━━━━━━━━━━━━━━━━━━━"]
+                for r in rows:
+                    r = dict(r) if not isinstance(r, dict) else r
+                    n = int(r["n"]); w = int(r["w"] or 0)
+                    lines.append(f"• <b>{r['strategy']}</b>: {n} صفقة | فوز {w*100//max(n,1)}% | "
+                                 f"صافي ${float(r['pnl'] or 0):+.2f} | متوسط {float(r['avgp'] or 0):+.2f}%")
+                if not rows:
+                    lines.append("لا بيانات.")
+                await self._send(session, chat_id, "\n".join(lines))
+            except Exception as e:
+                _log(f"[TGCmd] /strategies error: {e}")
+                await self._send(session, chat_id, f"❌ خطأ: {e}")
+
         elif cmd == "/help":
             await self._send(session, chat_id,
                 "🤖 <b>أوامر البوت:</b>\n"
@@ -4172,6 +4198,7 @@ class TelegramCommandHandler:
                 "/unwatch TLM — أزل من المراقبة\n"
                 "/watchlist — قائمة العملات تحت المراقبة\n"
                 "/pnl — سجل كل الصفقات مع الأرباح والخسائر 💰\n"
+                "/strategies [أيام] — أداء كل استراتيجية\n"
                 "/report — تقرير يومي فوري (أفضل 20 + مقارنة البوت)\n"
                 "/status — حالة هذا الشهر\n"
                 "/status N — إحصاءات آخر N يوم (مثال: /status 7)\n"
