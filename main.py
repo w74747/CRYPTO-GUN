@@ -1020,10 +1020,21 @@ class Executor:
             cand.sort(key=lambda x: float(x.get("quoteVolume") or 0), reverse=True)
             syms = [x["symbol"] for x in cand[:200]]
             data = []
-            for k in range(0, len(syms), 100):
-                batch = _j.dumps(syms[k:k+100], separators=(",", ":"))
-                data += _get("https://api.binance.com/api/v3/ticker?windowSize=1h&symbols="
-                             + _ureq.quote(batch))
+            _errs = 0
+            for k in range(0, len(syms), 40):
+                batch = _j.dumps(syms[k:k+40], separators=(",", ":"))
+                try:
+                    data += _get("https://api.binance.com/api/v3/ticker?windowSize=1h&symbols="
+                                 + _ureq.quote(batch))
+                except Exception as _be:
+                    _errs += 1
+                    if _errs <= 2:
+                        _body = ""
+                        try:
+                            _body = _be.read().decode()[:160]
+                        except Exception:
+                            pass
+                        _log(f"[S6] دفعة فشلت: {_be} {_body}")
         except Exception as e:
             _log(f"[S6] Binance 1h فشل: {e}")
             return []
@@ -2163,7 +2174,7 @@ class BTCTrendFilter:
 class EventFilter:
     """يمنع الدخول في عملات لديها حدث سلبي خلال 48 ساعة (فك قفل/إلغاء إدراج).
     يتطلب COINMARKETCAL_API_KEY (مجاني). بدونه يبقى معطلاً بلا أثر."""
-    URL = "https://developers.coinmarketcal.com/v1/events"
+    URL = "https://api.coinmarketcal.com/v1/events"
     KEYWORDS = ("unlock", "delist", "vesting", "token release", "removal")
 
     def __init__(self):
