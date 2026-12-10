@@ -1459,11 +1459,13 @@ class AIAdvisor:
                 if r.status == 200:
                     data = await r.json()
                     text = data["choices"][0]["message"]["content"].strip().lower()
+                    HEALTH.ok("DeepSeek AI")
                     if "approve" in text:
                         return "approve"
                     if "reject" in text:
                         return "reject"
                 else:
+                    HEALTH.fail("DeepSeek AI", f"status={r.status}")
                     self._ai_fail = getattr(self, "_ai_fail", 0) + 1
                     if self._ai_fail <= 3 or self._ai_fail % 20 == 0:
                         _log(f"[AI] ⚠️ DeepSeek status={r.status} — موافقة افتراضية (#{self._ai_fail}) {(await r.text())[:100]}")
@@ -1512,7 +1514,7 @@ _tg_queue:      asyncio.Queue = None
 _tg_worker_running: bool = False
 
 # أنواع الرسائل المقبولة فقط (تصفية صارمة)
-TG_IMPORTANT = {"trade_open", "trade_close", "alert_rocket", "alert_nofunds"}
+TG_IMPORTANT = {"trade_open", "trade_close", "alert_rocket", "alert_nofunds", "source_health"}
 
 def _get_tg_lock():
     global _tg_lock
@@ -1644,6 +1646,14 @@ class SignalAggregator:
                 if mexc_sym in self.ex.exchange.markets:
                     candidates[mexc_sym] = candidates.get(mexc_sym, 0) + 5
 
+        # 2b. DexScreener — عملات رائجة على DEX وموجودة على MEXC
+        _dx = getattr(self, "dex", None)
+        if _dx:
+            for sym in _dx.symbols():
+                mexc_sym = f"{sym}/USDT"
+                if mexc_sym in self.ex.exchange.markets:
+                    candidates[mexc_sym] = candidates.get(mexc_sym, 0) + 8
+
         # 3. New Listings — عملات جديدة (فرصة ضخمة)
         if self.cfg.new_listings_enabled:
             if not self._known_symbols:
@@ -1723,6 +1733,7 @@ class SignalAggregator:
         try:
             async with session.get(
                 "https://api.coingecko.com/api/v3/search/trending",
+                headers=_cg_headers(),
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as r:
                 if r.status == 200:
@@ -1739,6 +1750,7 @@ class SignalAggregator:
             try:
                 async with session.get(
                     "https://api.coingecko.com/api/v3/coins/markets",
+                    headers=_cg_headers(),
                     params={
                         "vs_currency": "usd",
                         "order": "percent_change_24h_desc",
@@ -1971,10 +1983,12 @@ class CryptoPanicFilter:
             except Exception as e:
                 _log(f"[NewsRSS] ⚠️ {url.split('/')[2]}: {str(e)[:60]}")
         if ok:
+            HEALTH.ok("أخبار RSS")
             self._negative_coins = coins
             _log(f"[NewsRSS] 📰 {ok}/{len(self.RSS_FEEDS)} مصادر | {len(coins)} عملة بخبر سلبي"
                  + (f": {', '.join(sorted(coins)[:8])}" if coins else ""))
         else:
+            HEALTH.fail("أخبار RSS", "كل المصادر فشلت")
             _log("[NewsRSS] ❌ كل مصادر RSS فشلت")
 
     async def refresh(self, session: aiohttp.ClientSession):
@@ -2134,9 +2148,11 @@ class FearGreedIndex:
                 self._value = int(entry.get("value", 50))
                 self._label = entry.get("value_classification", "Neutral")
                 self._last_refresh = now
+                HEALTH.ok("Fear&Greed")
                 emoji = "😱" if self._value < 25 else "😨" if self._value < 50 else "😏" if self._value < 75 else "🤑"
                 _log(f"[FearGreed] {emoji} {self._value}/100 — {self._label}")
         except Exception as e:
+            HEALTH.fail("Fear&Greed", e)
             _log(f"[FearGreed] ⚠️ {e}")
 
     @property
@@ -2267,6 +2283,196 @@ class BTCTrendFilter:
 
 
 # ══════════════════════════════════════════════════════════════
+# SOURCE HEALTH — تنبيه تلجرام عند تعطل أي مصدر بيانات
+# ══════════════════════════════════════════════════════════════
+class SourceHealth:
+    THRESHOLD = 3
+    def __init__(self):
+        self._fails: dict[str, int] = {}
+        self._last_err: dict[str, str] = {}
+        self._alerted: dict[str, float] = {}
+        self._pending: list[str] = []
+
+    def ok(self, name: str):
+        if self._fails.get(name, 0) >= self.THRESHOLD and name in self._alerted:
+            self._pending.append(f"✅ المصدر <b>{name}</b> عاد للعمل")
+            self._alerted.pop(name, None)
+        self._fails[name] = 0
+
+    def fail(self, name: str, err: str = ""):
+        self._fails[name] = self._fails.get(name, 0) + 1
+        self._last_err[name] = str(err)[:80]
+        if self._fails[name] >= self.THRESHOLD:
+            last = self._alerted.get(name, 0)
+            if time.time() - last > 3 * 3600:
+                self._alerted[name] = time.time()
+                self._pending.append(f"⚠️ المصدر <b>{name}</b> يفشل ({self._fails[name]} مرات متتالية): {self._last_err[name]}")
+
+    async def flush(self, cfg):
+        msgs, self._pending = self._pending, []
+        for m in msgs:
+            try:
+                await tg_send(cfg.telegram_token, cfg.telegram_chat_id, "🩺 " + m, "source_health")
+            except Exception:
+                pass
+
+HEALTH = SourceHealth()
+
+def _cg_headers() -> dict:
+    k = os.environ.get("COINGECKO_API_KEY", "")
+    return {"x-cg-demo-api-key": k} if k else {}
+
+
+# ══════════════════════════════════════════════════════════════
+# DERIVATIVES DATA — تمويل وفائدة مفتوحة (Bybit ثم Binance احتياطاً)
+# ══════════════════════════════════════════════════════════════
+class DerivativesData:
+    def __init__(self):
+        self._data: dict[str, dict] = {}
+        self._hist: dict[str, list] = {}
+        self._last = 0.0
+        self.source = "-"
+
+    async def refresh(self, session):
+        if time.time() - self._last < 300:
+            return
+        self._last = time.time()
+        data = {}
+        try:
+            async with session.get("https://api.bybit.com/v5/market/tickers", params={"category": "linear"},
+                                   timeout=aiohttp.ClientTimeout(total=12)) as r:
+                if r.status != 200:
+                    raise RuntimeError(f"Bybit status={r.status}")
+                j = await r.json()
+            for x in (j.get("result", {}) or {}).get("list", []) or []:
+                sym = x.get("symbol", "")
+                if not sym.endswith("USDT"):
+                    continue
+                base = sym[:-4]
+                data[base] = {"funding": float(x.get("fundingRate") or 0),
+                              "oi": float(x.get("openInterestValue") or 0)}
+            self.source = "Bybit"
+        except Exception as e1:
+            try:
+                async with session.get("https://fapi.binance.com/fapi/v1/premiumIndex",
+                                       timeout=aiohttp.ClientTimeout(total=12)) as r:
+                    if r.status != 200:
+                        raise RuntimeError(f"Binance status={r.status}")
+                    j = await r.json()
+                for x in j:
+                    sym = x.get("symbol", "")
+                    if sym.endswith("USDT"):
+                        data[sym[:-4]] = {"funding": float(x.get("lastFundingRate") or 0), "oi": 0.0}
+                self.source = "Binance"
+            except Exception as e2:
+                HEALTH.fail("المشتقات (Bybit/Binance)", f"{str(e1)[:40]} | {str(e2)[:40]}")
+                _log(f"[Derivs] ❌ Bybit: {str(e1)[:60]} | Binance: {str(e2)[:60]}")
+                return
+        HEALTH.ok("المشتقات (Bybit/Binance)")
+        now = time.time()
+        for b, d in data.items():
+            if d["oi"] > 0:
+                h = self._hist.setdefault(b, [])
+                h.append((now, d["oi"]))
+                self._hist[b] = [p for p in h if now - p[0] <= 4200]
+        self._data = data
+        hot = sorted(data.items(), key=lambda kv: -kv[1]["funding"])[:3]
+        _log(f"[Derivs] 📊 {self.source}: {len(data)} عقد | أعلى تمويل: " +
+             ", ".join(f"{b}={d['funding']*100:.3f}%" for b, d in hot))
+
+    def funding(self, symbol: str) -> float:
+        return self._data.get(symbol.split("/")[0].upper(), {}).get("funding", 0.0)
+
+    def oi_change_1h(self, symbol: str) -> float:
+        h = self._hist.get(symbol.split("/")[0].upper(), [])
+        if len(h) < 3 or h[0][1] <= 0:
+            return 0.0
+        return (h[-1][1] - h[0][1]) / h[0][1] * 100
+
+
+# ══════════════════════════════════════════════════════════════
+# DEXSCREENER — عملات رائجة على DEX (كشف مبكر)
+# ══════════════════════════════════════════════════════════════
+class DexScreenerTrending:
+    BASE = "https://api.dexscreener.com"
+    def __init__(self):
+        self._symbols: set = set()
+        self._last = 0.0
+
+    async def refresh(self, session):
+        if os.environ.get("DEXSCREENER_ENABLED", "true").lower() != "true":
+            return
+        if time.time() - self._last < 600:
+            return
+        self._last = time.time()
+        try:
+            async with session.get(f"{self.BASE}/token-boosts/top/v1",
+                                   timeout=aiohttp.ClientTimeout(total=12)) as r:
+                if r.status != 200:
+                    raise RuntimeError(f"status={r.status}")
+                boosts = await r.json()
+            by_chain: dict[str, list] = {}
+            for b in (boosts if isinstance(boosts, list) else [])[:40]:
+                if b.get("chainId") and b.get("tokenAddress"):
+                    by_chain.setdefault(b["chainId"], []).append(b["tokenAddress"])
+            found = set()
+            for chain, addrs in by_chain.items():
+                addrs = addrs[:30]
+                async with session.get(f"{self.BASE}/tokens/v1/{chain}/{','.join(addrs)}",
+                                       timeout=aiohttp.ClientTimeout(total=12)) as r2:
+                    if r2.status != 200:
+                        continue
+                    pairs = await r2.json()
+                for p in pairs if isinstance(pairs, list) else []:
+                    sym = ((p.get("baseToken") or {}).get("symbol") or "").upper()
+                    liq = float((p.get("liquidity") or {}).get("usd") or 0)
+                    h1 = float((p.get("priceChange") or {}).get("h1") or 0)
+                    if sym and liq >= 50_000 and h1 >= 2.0:
+                        found.add(sym)
+                await asyncio.sleep(1.0)
+            self._symbols = found
+            HEALTH.ok("DexScreener")
+            _log(f"[DexScreener] 🔥 {len(found)} عملة رائجة على DEX" + (f": {', '.join(sorted(found)[:6])}" if found else ""))
+        except Exception as e:
+            HEALTH.fail("DexScreener", e)
+            _log(f"[DexScreener] ⚠️ {e}")
+
+    def symbols(self) -> set:
+        return self._symbols
+
+
+# ══════════════════════════════════════════════════════════════
+# STABLECOIN FLOW (DefiLlama) — تدفق السيولة للسوق
+# ══════════════════════════════════════════════════════════════
+class StablecoinFlow:
+    URL = "https://stablecoins.llama.fi/stablecoincharts/all"
+    def __init__(self):
+        self.change_7d = 0.0
+        self._last = 0.0
+
+    async def refresh(self, session):
+        if time.time() - self._last < 3 * 3600:
+            return
+        self._last = time.time()
+        try:
+            async with session.get(self.URL, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status != 200:
+                    raise RuntimeError(f"status={r.status}")
+                j = await r.json()
+            tot = [float((x.get("totalCirculatingUSD") or {}).get("peggedUSD") or 0) for x in j[-9:]]
+            if len(tot) >= 8 and tot[-8] > 0:
+                self.change_7d = (tot[-1] - tot[-8]) / tot[-8] * 100
+            HEALTH.ok("DefiLlama")
+            _log(f"[Stablecoins] 💵 تغير المعروض 7 أيام: {self.change_7d:+.2f}%")
+        except Exception as e:
+            HEALTH.fail("DefiLlama", e)
+            _log(f"[Stablecoins] ⚠️ {e}")
+
+    def size_multiplier(self) -> float:
+        return 0.9 if self.change_7d < -1.0 else 1.0
+
+
+# ══════════════════════════════════════════════════════════════
 # EVENT FILTER — فك القفل / الإلغاء / الحرق (CoinMarketCal)
 # ══════════════════════════════════════════════════════════════
 class EventFilter:
@@ -2290,6 +2496,7 @@ class EventFilter:
                                    headers={"x-api-key": key, "Accept": "application/json"},
                                    timeout=aiohttp.ClientTimeout(total=15)) as r:
                 if r.status != 200:
+                    HEALTH.fail("CoinMarketCal", f"status={r.status}")
                     _log(f"[Events] ⚠️ status={r.status} {(await r.text())[:120]}")
                     return
                 data = await r.json()
@@ -2322,6 +2529,7 @@ class EventFilter:
                     if sym:
                         blocked[sym] = title[:60]
             self._blocked = blocked
+            HEALTH.ok("CoinMarketCal")
             _log(f"[Events] 🗓 فُحص {len(items)} حدث — {len(blocked)} عملة عليها حدث سلبي قريب")
         except Exception as e:
             _log(f"[Events] ⚠️ {e}")
@@ -5305,12 +5513,16 @@ class Orchestrator:
         self.binance   = BinanceListingMonitor(cfg, self.ex)
         self.funding   = FundingRateDetector(cfg)
         self.events    = EventFilter()
+        self.deriv     = DerivativesData()
+        self.dex       = DexScreenerTrending()
+        self.stable    = StablecoinFlow()
         self._daily_cache = (0.0, 0.0)
         self.news      = CryptoPanicFilter(cfg)
         self.lunar     = LunarCrushSignal(cfg)
         # SignalAggregator يحصل على مراجع CryptoPanic لدمج إشاراتها
         self.signals   = SignalAggregator(cfg, self.ex, self.db,
                                           news=self.news)
+        self.signals.dex = self.dex
         self.fear_greed = FearGreedIndex()
         self.btc_filter = BTCTrendFilter(self.ex)
         self.oi_monitor = OpenInterestMonitor()
@@ -5732,6 +5944,7 @@ class Orchestrator:
                 capital_multiplier *= self.fear_greed.position_size_multiplier()
             if self.cfg.btc_filter_enabled:
                 capital_multiplier *= self.btc_filter.position_size_multiplier()
+            capital_multiplier *= self.stable.size_multiplier()
             # حد أدنى 0.5× وأقصى 1.3×
             capital_multiplier = max(0.5, min(1.3, capital_multiplier))
             if abs(capital_multiplier - 1.0) > 0.05:
@@ -5774,8 +5987,9 @@ class Orchestrator:
 
             # ── زخم متزاحم (Funding مرتفع) + اتجاه BTC الهابط ──
             if signal.get("strategy") in ("S3", "S5", "S6") and not force_new_listing:
-                if self.funding.is_crowded_long(symbol):
-                    _log(f"[QualityGate] 👥 {symbol} Funding={self.funding.get_rate(symbol):.4f} — شراء متزاحم — تخطي")
+                _fr = max(self.funding.get_rate(symbol), self.deriv.funding(symbol))
+                if _fr >= float(os.environ.get("FUNDING_CROWDED", "0.0008")):
+                    _log(f"[QualityGate] 👥 {symbol} Funding={_fr:.4f} ({self.deriv.source}) — شراء متزاحم — تخطي")
                     self._shadow(symbol, signal, "funding_crowded")
                     return
                 if self.btc_filter.regime_down and self.btc_filter.change_4h < -2.5:
@@ -6003,6 +6217,13 @@ class Orchestrator:
                         await self._shadow_update()
                     except Exception as e:
                         _log(f"[Events/Shadow] ⚠️ {e}")
+
+                    for _src in (self.deriv, self.dex, self.stable):
+                        try:
+                            await _src.refresh(session)
+                        except Exception as e:
+                            _log(f"[Sources] ⚠️ {type(_src).__name__}: {e}")
+                    await HEALTH.flush(self.cfg)
 
                     # تحديث Funding Rate
                     try:
