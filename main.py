@@ -3037,12 +3037,12 @@ class StrategyEngine:
             atr_pct = 2.5
 
         # ── SL ديناميكي: 1.2× ATR تحت الدخول (لا يقل عن 1.5% ولا يزيد عن 6%) ──
-        sl_pct = max(1.5, min(6.0, atr_pct * 1.2))
+        sl_pct = max(float(os.environ.get('SL_MIN_PCT','2.5')), min(6.0, atr_pct * 1.2))
         # إذا كان هناك دعم قريب وأقرب من ATR → استخدمه
         if support > 0 and support < price:
             support_dist = (price - support) / price * 100
             if support_dist < sl_pct:
-                sl_pct = max(1.5, support_dist * 0.95)
+                sl_pct = max(float(os.environ.get('SL_MIN_PCT','2.5')), support_dist * 0.95)
 
         # ── TP ديناميكي: نسبة Risk/Reward لا تقل عن 2:1 ──────
         rr_min = 2.0  # الحد الأدنى لنسبة المكسب/الخسارة
@@ -4567,6 +4567,80 @@ class TelegramCommandHandler:
             except Exception as e:
                 await self._send(session, chat_id, f"❌ خطأ: {e}")
 
+        elif cmd == "/analyze":
+            try:
+                import json as _json
+                days = int(args[0]) if args else 14
+                rows = self.db.execute(
+                    "SELECT strategy, exit_type, net_pnl_usd, net_pnl_pct, notes, "
+                    "EXTRACT(EPOCH FROM (closed_at-opened_at))/60 AS mins "
+                    "FROM trades WHERE closed_at > NOW() - (%s || ' days')::interval "
+                    "AND strategy NOT IN ('DUST','RESTORED') AND net_pnl_usd IS NOT NULL "
+                    "AND COALESCE(exit_type,'') NOT LIKE 'dust%%' "
+                    "AND COALESCE(exit_type,'') NOT IN ('heal_dust','dead_coin_autoheal')",
+                    (str(days),), fetch=True) or []
+                rows = [dict(r) if not isinstance(r, dict) else r for r in rows]
+                if not rows:
+                    await self._send(session, chat_id, "لا بيانات كافية.")
+                else:
+                    W = [r for r in rows if float(r["net_pnl_usd"]) > 0]
+                    L = [r for r in rows if float(r["net_pnl_usd"]) <= 0]
+                    def _avg(xs, k):
+                        v = [x[k] for x in xs if x.get(k) is not None]
+                        return sum(v)/len(v) if v else None
+                    def _snaps(xs):
+                        out = []
+                        for x in xs:
+                            try:
+                                d = _json.loads(x.get("notes") or "{}")
+                                if d: out.append(d)
+                            except Exception:
+                                pass
+                        return out
+                    sw, sl_ = _snaps(W), _snaps(L)
+                    lines = [f"🔬 <b>تحليل الصفقات — آخر {days} يوم</b>",
+                             f"رابحة {len(W)} | خاسرة {len(L)} | صافي ${sum(float(r['net_pnl_usd']) for r in rows):+.2f}",
+                             "━━━━━━━━━━━━━━━━━━━━"]
+                    # أسباب الخروج
+                    by_exit = {}
+                    for r in rows:
+                        e = r.get("exit_type") or "?"
+                        t = by_exit.setdefault(e, [0, 0.0])
+                        t[0] += 1; t[1] += float(r["net_pnl_usd"])
+                    lines.append("<b>حسب سبب الخروج:</b>")
+                    for e, (n, p) in sorted(by_exit.items(), key=lambda kv: kv[1][1]):
+                        lines.append(f"• {e}: {n} | ${p:+.2f}")
+                    # مدة الخسائر والأرباح
+                    lines.append(f"\n⏱ متوسط مدة: رابحة {(_avg(W,'mins') or 0):.0f}د | خاسرة {(_avg(L,'mins') or 0):.0f}د")
+                    # مؤشرات الدخول (للصفقات المسجّل لها لقطة)
+                    if sw or sl_:
+                        lines.append(f"\n<b>مؤشرات الدخول (رابحة {len(sw)} / خاسرة {len(sl_)}):</b>")
+                        for k, lab in (("rsi","RSI"),("vol","الحجم×"),("gain","الارتفاع%"),
+                                       ("btc1h","BTC 1h"),("btc4h","BTC 4h"),("atr","ATR%"),("fg","F&G")):
+                            def m(ss):
+                                v = [float(x[k]) for x in ss if x.get(k) is not None]
+                                return f"{sum(v)/len(v):.1f}" if v else "-"
+                            lines.append(f"• {lab}: رابحة {m(sw)} | خاسرة {m(sl_)}")
+                        # نسبة النجاح حسب شرائح RSI والحجم
+                        allsn = [(float(r["net_pnl_usd"]) > 0, _json.loads(r["notes"]))
+                                 for r in rows if r.get("notes") and str(r["notes"]).startswith("{")]
+                        def bucket(key, edges, label):
+                            out = []
+                            for lo, hi in zip(edges[:-1], edges[1:]):
+                                g = [w for w, d in allsn if d.get(key) is not None and lo <= float(d[key]) < hi]
+                                if len(g) >= 2:
+                                    out.append(f"{lo:g}-{hi:g}: {sum(g)*100//len(g)}% ({len(g)})")
+                            if out: lines.append(f"فوز حسب {label}: " + " | ".join(out))
+                        bucket("rsi", [0,40,50,60,70,101], "RSI")
+                        bucket("vol", [0,1,1.5,2.5,100], "الحجم")
+                        bucket("btc4h", [-100,-1,0,1,100], "BTC 4h")
+                    else:
+                        lines.append("\n(مؤشرات الدخول تُسجَّل للصفقات الجديدة فقط — ستظهر بعد عدة صفقات)")
+                    await self._send(session, chat_id, "\n".join(lines))
+            except Exception as e:
+                _log(f"[TGCmd] /analyze error: {e}")
+                await self._send(session, chat_id, f"❌ خطأ: {e}")
+
         elif cmd == "/strategies":
             try:
                 days = int(args[0]) if args else 14
@@ -4602,6 +4676,7 @@ class TelegramCommandHandler:
                 "/watchlist — قائمة العملات تحت المراقبة\n"
                 "/pnl — سجل كل الصفقات مع الأرباح والخسائر 💰\n"
                 "/strategies [أيام] — أداء كل استراتيجية\n"
+                "/analyze [أيام] — تحليل الرابحة مقابل الخاسرة\n"
                 "/shadow — هل كانت الإشارات المرفوضة رفضاً صحيحاً\n"
                 "/report — تقرير يومي فوري (أفضل 20 + مقارنة البوت)\n"
                 "/status — حالة هذا الشهر\n"
@@ -6025,6 +6100,44 @@ class Orchestrator:
                     self._shadow(symbol, signal, "liquidity")
                     return
 
+            # ── بوابة المحترف: لا نشتري عملة في اتجاه هابط أو أضعف من البيتكوين ──
+            if not force_new_listing and os.environ.get("PRO_GATE", "1") == "1":
+                try:
+                    def _pro_check():
+                        d1 = self.ex.fetch_ohlcv(symbol, "1h", limit=60)
+                        if d1 is None or len(d1) < 55:
+                            return True, "no_data", {}
+                        c = d1["close"]
+                        ema20 = c.ewm(span=20, adjust=False).mean().iloc[-1]
+                        ema50 = c.ewm(span=50, adjust=False).mean().iloc[-1]
+                        px = float(c.iloc[-1])
+                        ch4 = (px / float(c.iloc[-5]) - 1) * 100   # تغيّر 4 ساعات
+                        info = {"ema20": ema20, "ema50": ema50, "ch4": ch4}
+                        if px < ema50:
+                            return False, f"السعر تحت EMA50 على 1H (اتجاه هابط)", info
+                        if ema20 < ema50:
+                            return False, "EMA20 تحت EMA50 على 1H", info
+                        return True, "ok", info
+                    _ok, _why, _inf = await asyncio.get_event_loop().run_in_executor(None, _pro_check)
+                    if not _ok:
+                        _log(f"[ProGate] 🚫 {symbol} {signal.get('strategy')} — {_why}")
+                        self._shadow(symbol, signal, "pro_trend")
+                        return
+                    # قوة نسبية: يجب ألا تكون العملة أضعف من البيتكوين خلال 4 ساعات
+                    _btc4 = float(self.btc_filter.change_4h)
+                    if _inf and _inf.get("ch4", 0) < _btc4 - 0.3:
+                        _log(f"[ProGate] 🚫 {symbol} أضعف من BTC (4h {_inf['ch4']:+.1f}% < {_btc4:+.1f}%)")
+                        self._shadow(symbol, signal, "pro_rs")
+                        return
+                    # لا مطاردة: RSI مرتفع بعد تقاطع (S2) أو أي استراتيجية غير الزخم
+                    _rsi_in = float(signal.get("rsi") or 0)
+                    if signal.get("strategy") in ("S1", "S2", "S4") and _rsi_in > float(os.environ.get("PRO_MAX_RSI", "62")):
+                        _log(f"[ProGate] 🚫 {symbol} RSI={_rsi_in:.0f} مطاردة — تخطي")
+                        self._shadow(symbol, signal, "pro_chase")
+                        return
+                except Exception as _pe:
+                    _log(f"[ProGate] {symbol}: {_pe}")
+
             # ── بوابة التذبذب: وقف الخسارة محدود بـ 6%، فلا ندخل عملة تذبذبها (ATR) أكبر منه بكثير ──
             # (XEF: ATR=10.3% وSL=6% → خسرت -10.4% بقفزة تحت الوقف)
             if not force_new_listing:
@@ -6076,6 +6189,25 @@ class Orchestrator:
             )
             if trade_id:
                 state.db_trade_id = trade_id
+                try:
+                    import json as _json
+                    _snap = {
+                        "rsi": round(float(signal.get("rsi") or 0), 1),
+                        "vol": round(float(signal.get("vol_ratio") or 0), 2),
+                        "gain": round(float(signal.get("gain_pct") or 0), 2),
+                        "fg": int(self.fear_greed.value) if self.fear_greed.value is not None else None,
+                        "btc1h": round(float(self.btc_filter.change_1h), 2),
+                        "btc4h": round(float(self.btc_filter.change_4h), 2),
+                        "atr": round(float(atr_now or 0), 2),
+                        "sl": round((price - float(targets["sl"])) / price * 100, 2),
+                        "tp1": round((float(targets["tp1"]) - price) / price * 100, 2),
+                        "hr": int(time.time() // 3600 % 24),
+                        "score": signal.get("score"),
+                    }
+                    self.db.execute("UPDATE trades SET notes=%s WHERE id=%s",
+                                    (_json.dumps(_snap), trade_id))
+                except Exception as _ne:
+                    _log(f"[DB] snapshot {symbol}: {_ne}")
 
             self.slots.occupy(state)
 
