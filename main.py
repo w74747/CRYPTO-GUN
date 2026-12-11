@@ -4186,7 +4186,7 @@ class AutoHeal:
                             if time.time() < getattr(self, '_dust_conv_off_until', 0):
                                 raise RuntimeError('معطّل مؤقتاً')
                             # MEXC تدعم تحويل الغبار لـ MX عبر API الخاص
-                            # نجرب /api/v3/capital/convert/dust
+                            # المسار الرسمي: POST /api/v3/capital/convert (وليس /convert/dust)
                             import urllib.request as _ur2, urllib.parse as _up2
                             import hmac as _hmac, hashlib as _hs
                             ts_ms = int(time.time() * 1000)
@@ -4197,7 +4197,7 @@ class AutoHeal:
                                 params_str.encode(), _hs.sha256
                             ).hexdigest()
                             convert_url = (
-                                f"https://api.mexc.com/api/v3/capital/convert/dust"
+                                f"https://api.mexc.com/api/v3/capital/convert"
                                 f"?{params_str}&signature={sig}"
                             )
                             req = _ur2.Request(convert_url, method="POST")
