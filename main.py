@@ -4202,7 +4202,7 @@ class AutoHeal:
                             )
                             req = _ur2.Request(convert_url, method="POST")
                             req.add_header("X-MEXC-APIKEY", self.cfg.mexc_api_key)
-                            req.add_header("Content-Type", "application/x-www-form-urlencoded")
+                            req.add_header("Content-Type", "application/json")
                             with _ur2.urlopen(req, timeout=8) as resp:
                                 resp_data = _json.loads(resp.read())
                                 if resp_data.get("totalTransferedAmount"):
