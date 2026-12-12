@@ -6057,20 +6057,7 @@ class Orchestrator:
                 if ob_ratio >= self.cfg.orderbook_ratio_min:
                     signal["ob_boost"] = True
 
-            # AI موافقة — SAFE_COINS تُوافق تلقائياً لتجنب التأخير
-            _SAFE_SET3 = {s.replace("/USDT","") for s in self.ex.SAFE_COINS}
-            if symbol.replace("/USDT","") in _SAFE_SET3:
-                ai_vote = "approve"
-                _log(f"[AI] 🛡️ {symbol} SAFE_COIN — موافقة تلقائية")
-            else:
-                ai_vote = await self.ai.approve(
-                    session, symbol, signal["strategy"],
-                    signal["rsi"], signal["gain_pct"], signal["vol_ratio"],
-                    signal_source
-                )
-                if ai_vote == "reject":
-                    _log(f"[AI] ❌ {symbol} رُفض")
-                    return
+            ai_vote = "approve"  # يُحسم لاحقاً بعد اجتياز كل البوابات (توفير رصيد AI)
 
             # فحص ثانٍ مع الرصيد الحر (بعد AI approval)
             check_bal = free_usdt if free_usdt > 0 else self.ex.free_usdt()
@@ -6206,6 +6193,30 @@ class Orchestrator:
                         return
                 except Exception as _ae:
                     _log(f"[QualityGate] ATR {symbol}: {_ae}")
+
+            # AI موافقة (آخر خطوة قبل الشراء) — SAFE_COINS تُوافق تلقائياً لتجنب التأخير
+            _SAFE_SET3 = {s.replace("/USDT","") for s in self.ex.SAFE_COINS}
+            if symbol.replace("/USDT","") in _SAFE_SET3:
+                ai_vote = "approve"
+                _log(f"[AI] 🛡️ {symbol} SAFE_COIN — موافقة تلقائية")
+            else:
+                _ck = (symbol, signal["strategy"])
+                _cache = getattr(self, "_ai_cache", None)
+                if _cache is None:
+                    _cache = self._ai_cache = {}
+                _hit = _cache.get(_ck)
+                if _hit and time.time() - _hit[0] < 1800:
+                    ai_vote = _hit[1]
+                else:
+                    ai_vote = await self.ai.approve(
+                        session, symbol, signal["strategy"],
+                        signal["rsi"], signal["gain_pct"], signal["vol_ratio"],
+                        signal_source
+                    )
+                    _cache[_ck] = (time.time(), ai_vote)
+                if ai_vote == "reject":
+                    _log(f"[AI] ❌ {symbol} رُفض")
+                    return
 
             # تنفيذ الشراء
             result = await asyncio.get_event_loop().run_in_executor(
