@@ -1082,6 +1082,43 @@ class Executor:
                 "vol_ratio": vol_usd / (min_vol_usd * 2) if min_vol_usd > 0 else 1.0
             })
 
+        # ── مصدر MEXC الأصلي: عملات غير مدرجة في Binance (مثل AT/PREDICT) ──
+        try:
+            _seen = {r["symbol"] for r in results}
+            _bn = {t.get("symbol", "")[:-4] + "/USDT" for t in (data or [])}
+            _tk = self.safe_fetch_tickers() or {}
+            _cands = []
+            for _sym, _t in _tk.items():
+                if not _sym.endswith("/USDT") or _sym in _seen or _sym in _bn:
+                    continue
+                _b = _sym[:-5]
+                if _b in STABLES or _b in BANNED or _b in self._geo_blocked:
+                    continue
+                if (_b.endswith("3L") or _b.endswith("3S") or _b.endswith("UP") or _b.endswith("DOWN")):
+                    continue
+                if mexc_markets and _sym not in mexc_markets:
+                    continue
+                _ch = float(_t.get("percentage") or 0)
+                _qv = float(_t.get("quoteVolume") or 0)
+                if _ch >= 3.0 and _qv >= 300_000:
+                    _cands.append((_ch, _sym, _qv, float(_t.get("last") or 0)))
+            _cands.sort(reverse=True)
+            for _ch24, _sym, _qv, _px in _cands[:25]:
+                try:
+                    _df = self.fetch_ohlcv(_sym, "5m", limit=14)
+                    if _df is None or len(_df) < 13:
+                        continue
+                    _c = _df["close"]
+                    _c1h = (float(_c.iloc[-1]) / float(_c.iloc[-13]) - 1) * 100
+                    if _c1h >= min_1h_pct and _px > 0:
+                        results.append({"symbol": _sym, "change_1h": _c1h, "volume_usd": _qv,
+                                        "price": _px, "vol_ratio": _qv / (min_vol_usd * 2),
+                                        "src": "mexc"})
+                except Exception:
+                    continue
+        except Exception as _me:
+            _log(f"[S6] مصدر MEXC الأصلي: {_me}")
+
         results.sort(key=lambda x: x["change_1h"], reverse=True)
         top = results[:count]
         if top:
@@ -3433,6 +3470,19 @@ class TradeMonitor:
                 f"⏱ في الصفقة: {hrs_in_trade:.0f} ساعة (حد 48h)\n"
                 f"📊 P&L: {pnl_pct_now:+.1f}%\n"
                 f"💡 تحرير رأس المال للفرص الجديدة"
+            )
+
+        # ── المستوى 1.5: صفقة راكدة — 12 ساعة وحركة أقل من ±1% بلا TP1 ──
+        # تحجز خانة وتمنع فرصاً أفضل → نحرر رأس المال
+        elif (hrs_in_trade >= float(os.environ.get("STALE_HOURS", "12"))
+              and abs(pnl_pct_now) < float(os.environ.get("STALE_BAND_PCT", "1.0"))
+              and not state.partial1_done):
+            exit_reason = "stale_flat"
+            exit_msg = (
+                f"💤 صفقة راكدة — {state.symbol.replace('/USDT','')}\n"
+                f"⏱ في الصفقة: {hrs_in_trade:.0f} ساعة\n"
+                f"📊 P&L: {pnl_pct_now:+.1f}% (ضمن ±1%)\n"
+                f"💡 تحرير الخانة لفرصة أفضل"
             )
 
         # ── المستوى 2: 24 ساعة + خسارة + زخم ميت ──
@@ -6113,6 +6163,9 @@ class Orchestrator:
                         px = float(c.iloc[-1])
                         ch4 = (px / float(c.iloc[-5]) - 1) * 100   # تغيّر 4 ساعات
                         info = {"ema20": ema20, "ema50": ema50, "ch4": ch4}
+                        if signal.get("strategy") in ("S5", "S6"):
+                            # زخم/انفجار مبكر: السعر يكون تحت EMA50 في بدايته → لا نشترط الاتجاه
+                            return True, "momentum_exempt", info
                         if px < ema50:
                             return False, f"السعر تحت EMA50 على 1H (اتجاه هابط)", info
                         if ema20 < ema50:
