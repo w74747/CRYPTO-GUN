@@ -3702,6 +3702,21 @@ class TradeMonitor:
             f"🛡 SL محمي عند نقطة التعادل", "review"
         )
 
+    def _tp1_lock_sl(self, state: SlotState) -> float:
+        """وقف بعد TP1: أسفل سعر TP1 بقليل (يحجز معظم الربح) — لا يقل عن التعادل.
+        الهامش = 0.4×ATR بين 0.5% و1.5% (يُلغى بـ TP1_LOCK_BUFFER_MIN=-1)."""
+        be = state.entry_price * 1.001
+        try:
+            bmin = float(os.environ.get("TP1_LOCK_BUFFER_MIN", "0.5"))
+            if bmin < 0 or state.tp1_price <= state.entry_price:
+                return be
+            bmax = float(os.environ.get("TP1_LOCK_BUFFER_MAX", "1.5"))
+            atr = state.atr_pct if state.atr_pct > 0 else 2.0
+            buf = max(bmin, min(bmax, atr * 0.4))
+            return max(be, state.tp1_price * (1 - buf / 100))
+        except Exception:
+            return be
+
     async def _update_trailing(self, state: SlotState, price: float, pnl_pct: float):
         """
         Trailing Stop ديناميكي — نموذج موحد:
@@ -3737,7 +3752,7 @@ class TradeMonitor:
                 new_trail_sl = max(new_trail_sl,
                                    state.entry_price + _keep * (state.highest_price - state.entry_price))
             breakeven = state.entry_price * 1.001
-            new_trail_sl = max(new_trail_sl, breakeven)
+            new_trail_sl = max(new_trail_sl, breakeven, self._tp1_lock_sl(state))
 
         if new_trail_sl > state.trailing_sl:
             self.slots.update(state.symbol, trailing_sl=new_trail_sl)
@@ -3779,7 +3794,7 @@ class TradeMonitor:
         remaining    = max(total_qty - sold_qty, 0.0) if sold_qty > 0 else total_qty
         realized     = (fill_price - state.entry_price) * sold_qty if sold_qty > 0 else 0.0
         pnl_pct      = (fill_price - state.entry_price) / state.entry_price * 100
-        breakeven_sl = state.entry_price * 1.001
+        breakeven_sl = self._tp1_lock_sl(state)   # أسفل TP1 بقليل (لا يقل عن التعادل)
         self.slots.update(state.symbol,
             partial1_done=True,
             remaining_qty=remaining,
@@ -3803,7 +3818,7 @@ class TradeMonitor:
             "━━━━━━━━━━━━━━━━━━━━\n"
             f"✅ بيع {ratio*100:.0f}% عند <code>{fill_price:.6g}</code> (+{pnl_pct:.1f}%)\n"
             f"💰 ربح محقق: <code>${realized:+.2f}</code>\n"
-            f"🛡 SL للباقي رُفع للتعادل: <code>{breakeven_sl:.6g}</code>\n"
+            f"🛡 SL للباقي رُفع تحت TP1 بقليل: <code>{breakeven_sl:.6g}</code> (يحجز معظم الربح)\n"
             f"🔄 الباقي يتابع نحو TP2 ثم Trailing — لا خسارة ممكنة على هذا الجزء"
             f"{sell_note}", "trade_close"
         )
