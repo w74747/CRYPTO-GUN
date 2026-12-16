@@ -3544,6 +3544,14 @@ class TradeMonitor:
                 _ur2.urlopen(_url, timeout=5)
             except Exception:
                 pass
+            # قياس: ماذا يفعل السعر بعد هذا الخروج؟ (يظهر في /shadow قسم «بعد الخروج»)
+            try:
+                if price and price > 0:
+                    self.db.execute(
+                        "INSERT INTO shadow_signals (symbol,strategy,reason,price0) VALUES (%s,%s,%s,%s)",
+                        (state.symbol, str(state.strategy), ("exit_" + exit_reason)[:60], float(price)))
+            except Exception:
+                pass
             await self._close_position(state, price, exit_reason)
             return
 
@@ -4617,17 +4625,28 @@ class TelegramCommandHandler:
                     "SELECT reason, COUNT(*) n, "
                     "ROUND(AVG((p4h-price0)/price0*100)::numeric,2) a4, "
                     "ROUND(100.0*AVG(CASE WHEN p4h>price0*1.03 THEN 1 ELSE 0 END)::numeric,0) up3, "
-                    "ROUND(100.0*AVG(CASE WHEN p4h<price0*0.97 THEN 1 ELSE 0 END)::numeric,0) dn3 "
+                    "ROUND(100.0*AVG(CASE WHEN p4h<price0*0.97 THEN 1 ELSE 0 END)::numeric,0) dn3, "
+                    "ROUND(100.0*AVG(CASE WHEN p4h>price0*1.02 THEN 1 ELSE 0 END)::numeric,0) up2, "
+                    "ROUND(100.0*AVG(CASE WHEN p4h<price0*0.98 THEN 1 ELSE 0 END)::numeric,0) dn2 "
                     "FROM shadow_signals WHERE p4h IS NOT NULL AND price0>0 GROUP BY reason ORDER BY n DESC",
                     fetch=True) or []
                 lines = ["👻 <b>الإشارات المرفوضة — ماذا حدث بعد 4 ساعات</b>\n━━━━━━━━━━━━━━━━━━━━"]
+                ex_lines = []
                 for r in rows:
+                    if str(r["reason"]).startswith("exit_"):
+                        ex_lines.append(f"• <b>{str(r['reason'])[5:]}</b>: {r['n']} خروج | متوسط السعر بعده {float(r['a4'] or 0):+.2f}% | "
+                                        f"ارتفع>2% (خرجنا مبكراً): {int(r['up2'] or 0)}% | هبط>2% (وفّر علينا): {int(r['dn2'] or 0)}%")
+                        continue
                     lines.append(f"• <b>{r['reason']}</b>: {r['n']} إشارة | متوسط {float(r['a4'] or 0):+.2f}% | "
                                  f"ارتفعت>3%: {int(r['up3'] or 0)}% | هبطت>3%: {int(r['dn3'] or 0)}%")
                 if not rows:
                     lines.append("لا بيانات بعد (تحتاج 4 ساعات على الأقل).")
                 else:
                     lines.append("\nإذا كانت «هبطت» أكثر من «ارتفعت» فالبوابة تحمينا.")
+                if ex_lines:
+                    lines.append("\n🚪 <b>بعد الخروج (هل كان خروجنا صحيحاً؟)</b>")
+                    lines += ex_lines
+                    lines.append("سالب = السعر هبط بعد خروجنا (الخروج وفّر علينا). موجب = ارتفع (خرجنا مبكراً).")
                 await self._send(session, chat_id, "\n".join(lines))
             except Exception as e:
                 await self._send(session, chat_id, f"❌ خطأ: {e}")
