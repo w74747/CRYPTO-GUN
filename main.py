@@ -2431,6 +2431,86 @@ class DerivativesData:
 # ══════════════════════════════════════════════════════════════
 # DEXSCREENER — عملات رائجة على DEX (كشف مبكر)
 # ══════════════════════════════════════════════════════════════
+class SnapshotScanner:
+    """S7 — كاشف الانفجار المبكر: لقطات أسعار MEXC كل دقيقة ومقارنتها بلقطة قبل 5 و15 دقيقة.
+    يلتقط ارتفاع السعر + قفزة حجم التداول خلال دقائق، قبل أن تظهر في شموع الساعة."""
+    _STABLES = {"USDC","USDT","BUSD","TUSD","FDUSD","DAI","USD1","USDP","USDS"}
+    _BANNED  = {"PNIC","GROK","MONTRA"}
+
+    def __init__(self):
+        self.snaps = []   # [(ts, {sym: (last, quoteVol24h, pct24)})]
+
+    def update(self, tickers: dict):
+        now = time.time()
+        d = {}
+        for sym, t in (tickers or {}).items():
+            if not sym.endswith("/USDT") or not sym.isascii():
+                continue
+            try:
+                last = float(t.get("last") or 0)
+                qv   = float(t.get("quoteVolume") or 0)
+                pct  = float(t.get("percentage") or 0)
+            except Exception:
+                continue
+            if last > 0 and qv > 0:
+                d[sym] = (last, qv, pct)
+        if d:
+            self.snaps.append((now, d))
+        cutoff = now - 2400
+        self.snaps = [x for x in self.snaps if x[0] >= cutoff]
+
+    def _near(self, age: float, tol: float):
+        if len(self.snaps) < 2:
+            return None
+        now = self.snaps[-1][0]
+        best = None
+        for ts, d in self.snaps[:-1]:
+            diff = abs((now - ts) - age)
+            if diff <= tol and (best is None or diff < best[0]):
+                best = (diff, d)
+        return best[1] if best else None
+
+    def candidates(self) -> list:
+        s15 = self._near(900, 150)
+        if not s15:
+            return []
+        s5 = self._near(300, 90)
+        now_d = self.snaps[-1][1]
+        min15  = float(os.environ.get("S7_MIN_CHG_15M", "2.0"))
+        max15  = float(os.environ.get("S7_MAX_CHG_15M", "12.0"))
+        min5   = float(os.environ.get("S7_MIN_CHG_5M", "0.4"))
+        mult   = float(os.environ.get("S7_MIN_VOL_MULT", "4.0"))
+        max24  = float(os.environ.get("S7_MAX_24H_PCT", "25.0"))
+        min_qv = float(os.environ.get("S7_MIN_QV_USD", "300000"))
+        out = []
+        for sym, (px, qv, pct24) in now_d.items():
+            base = sym[:-5]
+            if base in self._STABLES or base in self._BANNED:
+                continue
+            if base.endswith(("3L", "3S", "5L", "5S", "UP", "DOWN")):
+                continue
+            if qv < min_qv or pct24 > max24:
+                continue
+            old = s15.get(sym)
+            if not old or old[0] <= 0:
+                continue
+            chg15 = (px / old[0] - 1) * 100
+            if chg15 < min15 or chg15 > max15:
+                continue
+            if s5:
+                o5 = s5.get(sym)
+                if o5 and o5[0] > 0 and (px / o5[0] - 1) * 100 < min5:
+                    continue   # الحركة تباطأت — لا نلحق بها
+            base15 = qv / 96.0                      # متوسط حجم 15 دقيقة خلال 24h
+            ratio = max(0.0, qv - old[1]) / base15 if base15 > 0 else 0.0
+            if ratio < mult:
+                continue
+            out.append({"symbol": sym, "chg15": chg15, "ratio": ratio, "qv": qv,
+                        "score": chg15 * min(ratio, 10.0)})
+        out.sort(key=lambda x: x["score"], reverse=True)
+        return out
+
+
 class DexScreenerTrending:
     BASE = "https://api.dexscreener.com"
     def __init__(self):
@@ -2920,6 +3000,34 @@ class StrategyEngine:
             _log(f"[S6] ⚠️ {symbol}: {e}")
             return None
 
+    def check_s7(self, symbol: str, chg15: float = 0.0, ratio: float = 0.0) -> Optional[dict]:
+        """S7 — انفجار مبكر مكتشف بلقطات الأسعار (دقائق من بدايته). تأكيد خفيف على شموع 5m."""
+        try:
+            df5 = self.ex.fetch_ohlcv(symbol, "5m", limit=30)
+            if df5 is None or len(df5) < 10:
+                return None
+            c = df5["close"]
+            price = float(c.iloc[-1])
+            if price <= 0:
+                return None
+            rsi = calc_rsi(c)
+            max_rsi = float(os.environ.get("S7_MAX_RSI", "70"))
+            if rsi > max_rsi:
+                _log(f"[S7] {symbol} RSI={rsi:.0f} > {max_rsi:.0f} — تخطي")
+                return None
+            if float(c.iloc[-1]) < float(c.iloc[-2]) * 0.997:
+                _log(f"[S7] {symbol} آخر شمعة تراجعت — تخطي")
+                return None
+            _log(f"[S7⚡] {symbol} +{chg15:.1f}%/15د حجم×{ratio:.1f} RSI={rsi:.0f} — انفجار مبكر!")
+            return {
+                "strategy": "S7", "rsi": rsi, "rsi_15m": rsi, "rsi_1h": rsi,
+                "gain_pct": chg15, "vol_ratio": ratio, "price": price,
+                "trigger": "snapshot_surge", "score": 60,
+            }
+        except Exception as e:
+            _log(f"[S7] ⚠️ {symbol}: {e}")
+            return None
+
     def check_s5(self, symbol: str, change_pct: float = 0.0) -> Optional[dict]:
         """
         S5 — Top Gainers Momentum (من Binance):
@@ -3112,7 +3220,7 @@ class StrategyEngine:
             tp3_pct = tp1_pct * 3.5
             sl_pct  = max(5.0, atr_pct * 1.5)
 
-        elif s in ("S5", "S6"):
+        elif s in ("S5", "S6", "S7"):
             # Top Gainer / Early Mover: زخم قوي من السوق → أهداف طموحة
             # TP1 يعادل ~نصف الحركة المحققة بالفعل، TP2 يستهدف استمرار الموجة
             momentum_boost = min(1.5, 1.0 + (gain / 60) + (vol_r / 16))
@@ -5889,13 +5997,20 @@ class Orchestrator:
                 # S5 أولاً إذا جاء من Top Gainers (momentum قوي من Binance)
                 is_s5 = signal_source.startswith("s5_top_gainer")
                 is_s6 = signal_source.startswith("s6_early_mover")
-                if is_s5 or is_s6:
+                is_s7 = signal_source.startswith("s7_snapshot")
+                if is_s5 or is_s6 or is_s7:
                     try:
                         chg_pct = float(signal_source.split("_")[-2].replace("pct", "")) if "pct" in signal_source else 0.0
                     except Exception:
                         chg_pct = 0.0
                     try:
-                        if is_s6:
+                        if is_s7:
+                            _p = signal_source.split("_")
+                            _c15, _rt = float(_p[2]), float(_p[3])
+                            signal = await asyncio.get_event_loop().run_in_executor(
+                                None, self.strategy.check_s7, symbol, _c15, _rt
+                            )
+                        elif is_s6:
                             # S6 يستخدم check_s6_early (شموع 5m، RSI أكثر مرونة)
                             signal = await asyncio.get_event_loop().run_in_executor(
                                 None, self.strategy.check_s6_early, symbol, chg_pct
@@ -6146,7 +6261,7 @@ class Orchestrator:
                 return
 
             # ── زخم متزاحم (Funding مرتفع) + اتجاه BTC الهابط ──
-            if signal.get("strategy") in ("S3", "S5", "S6") and not force_new_listing:
+            if signal.get("strategy") in ("S3", "S5", "S6", "S7") and not force_new_listing:
                 _fr = max(self.funding.get_rate(symbol), self.deriv.funding(symbol))
                 if _fr >= float(os.environ.get("FUNDING_CROWDED", "0.0008")):
                     _log(f"[QualityGate] 👥 {symbol} Funding={_fr:.4f} ({self.deriv.source}) — شراء متزاحم — تخطي")
@@ -6184,7 +6299,7 @@ class Orchestrator:
                         px = float(c.iloc[-1])
                         ch4 = (px / float(c.iloc[-5]) - 1) * 100   # تغيّر 4 ساعات
                         info = {"ema20": ema20, "ema50": ema50, "ch4": ch4}
-                        if signal.get("strategy") in ("S5", "S6"):
+                        if signal.get("strategy") in ("S5", "S6", "S7"):
                             # زخم/انفجار مبكر: السعر يكون تحت EMA50 في بدايته → لا نشترط الاتجاه
                             return True, "momentum_exempt", info
                         if px < ema50:
@@ -6318,7 +6433,7 @@ class Orchestrator:
                 })
 
             # إشعار Telegram
-            emoji   = {"S4": "🔮", "S3": "🚀", "NEW_LISTING": "🆕", "S1": "📉", "S2": "📈"}.get(signal["strategy"], "📊")
+            emoji   = {"S4": "🔮", "S3": "🚀", "NEW_LISTING": "🆕", "S1": "📉", "S2": "📈", "S7": "⚡"}.get(signal["strategy"], "📊")
             boosts = []
             if signal.get("ob_boost"):          boosts.append("📚 Order Book")
             if signal.get("funding_boost"):     boosts.append("📉 Funding Squeeze")
@@ -6379,6 +6494,54 @@ class Orchestrator:
         if slots_info:
             text += f"\n📊 الصفقات النشطة:\n{slots_info}"
         await self._send_tg(text)
+
+    async def _s7_loop(self):
+        """S7 — كاشف الانفجار المبكر: لقطة أسعار كل دقيقة، مستقل عن حلقة الفحص الرئيسية"""
+        if os.environ.get("S7_ENABLED", "1") != "1":
+            _log("[S7] معطّل (S7_ENABLED!=1)")
+            return
+        scanner = SnapshotScanner()
+        seen: dict = {}
+        cooldown = float(os.environ.get("S7_COOLDOWN_MIN", "30")) * 60
+        cap = float(os.environ.get("S7_CAPITAL_USD", "15"))
+        loop = asyncio.get_event_loop()
+        await asyncio.sleep(45)
+        _log(f"[S7] ⚡ بدأ كاشف الانفجار المبكر (حجم الصفقة ${cap:.0f})")
+        connector = aiohttp.TCPConnector(limit=10, limit_per_host=4)
+        async with aiohttp.ClientSession(connector=connector) as session:
+            n = 0
+            while True:
+                try:
+                    await asyncio.sleep(60)
+                    tk = await loop.run_in_executor(None, self.ex.safe_fetch_tickers)
+                    scanner.update(tk)
+                    n += 1
+                    if n % 30 == 0:
+                        _log(f"[S7] 💓 {n} لقطة | مرشحون الآن: {len(scanner.candidates())}")
+                    cands = scanner.candidates()
+                    if not cands:
+                        continue
+                    balance = await loop.run_in_executor(None, self.ex.free_usdt)
+                    mk = getattr(self.ex.exchange, "markets", None) or {}
+                    for c in cands[:3]:
+                        sym = c["symbol"]
+                        if mk and sym not in mk:
+                            continue
+                        if time.time() - seen.get(sym, 0) < cooldown:
+                            continue
+                        if not self.slots.can_open(sym, balance):
+                            break
+                        seen[sym] = time.time()
+                        _log(f"[S7⚡] مرشح {sym} +{c['chg15']:.1f}%/15د حجم×{c['ratio']:.1f} (سيولة ${c['qv']/1e6:.2f}M) — فحص...")
+                        await self._process_symbol(
+                            session, sym, cap,
+                            signal_source=f"s7_snapshot_{c['chg15']:.1f}_{c['ratio']:.1f}",
+                            free_usdt=balance,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    _log(f"[S7] ⚠️ {type(e).__name__}: {e}")
 
     async def scan_loop(self):
         """
@@ -6852,6 +7015,7 @@ class Orchestrator:
             watchlist_task    = asyncio.create_task(self.tg_cmd.watchlist_monitor(tg_session))
             daily_report_task = asyncio.create_task(self.tg_cmd.daily_report_task(tg_session))
             pos_review_task   = asyncio.create_task(self.tg_cmd.open_positions_review_task(tg_session))
+            s7_task           = asyncio.create_task(self._s7_loop())
             # أعطِ الـ tasks فرصة للبدء قبل scan_loop
             await asyncio.sleep(2)
             _log("[Run] ✅ كل المهام بدأت — بدء scan_loop")
@@ -6865,6 +7029,7 @@ class Orchestrator:
                 watchlist_task.cancel()
                 daily_report_task.cancel()
                 pos_review_task.cancel()
+                s7_task.cancel()
 
 
 # ══════════════════════════════════════════════════════════════
