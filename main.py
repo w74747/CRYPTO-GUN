@@ -6283,6 +6283,14 @@ class Orchestrator:
                     self._shadow(symbol, signal, "btc_regime")
                     return
 
+            # ── هبوط BTC السريع: لا ارتداد/شراء أثناء الانهيار (S1/S2/S4) ──
+            if signal.get("strategy") in ("S1", "S2", "S4") and not force_new_listing:
+                _b1 = float(self.btc_filter.change_1h)
+                if _b1 <= -float(os.environ.get("BTC_1H_DUMP_MAX", "1.5")):
+                    _log(f"[QualityGate] 🩸 {symbol} BTC 1H={_b1:+.1f}% — هبوط سريع، لا شراء ارتداد — تخطي")
+                    self._shadow(symbol, signal, "btc_dump")
+                    return
+
             # ── فحص السيولة (الفارق + عمق الدفتر) ──
             if not force_new_listing:
                 _liq_ok, _liq_why, _sp = await asyncio.get_event_loop().run_in_executor(
