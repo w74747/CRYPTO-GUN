@@ -3818,18 +3818,20 @@ class TradeMonitor:
             f"🛡 SL محمي عند نقطة التعادل", "review"
         )
 
-    def _tp1_lock_sl(self, state: SlotState) -> float:
+    def _tp1_lock_sl(self, state: SlotState, base: float = 0.0) -> float:
         """وقف بعد TP1: أسفل سعر TP1 بقليل (يحجز معظم الربح) — لا يقل عن التعادل.
         الهامش = 0.4×ATR بين 0.5% و1.5% (يُلغى بـ TP1_LOCK_BUFFER_MIN=-1)."""
         be = state.entry_price * 1.001
         try:
             bmin = float(os.environ.get("TP1_LOCK_BUFFER_MIN", "0.5"))
-            if bmin < 0 or state.tp1_price <= state.entry_price:
+            # الأساس: سعر TP1 الفعلي (fill)، وإلا الأدنى بين tp1 المعدّل والقمة — حتى لا يتجاوز السعر
+            ref = base if base > 0 else min(state.tp1_price, state.highest_price or state.tp1_price)
+            if bmin < 0 or ref <= state.entry_price:
                 return be
             bmax = float(os.environ.get("TP1_LOCK_BUFFER_MAX", "1.5"))
             atr = state.atr_pct if state.atr_pct > 0 else 2.0
             buf = max(bmin, min(bmax, atr * 0.4))
-            return max(be, state.tp1_price * (1 - buf / 100))
+            return max(be, ref * (1 - buf / 100))
         except Exception:
             return be
 
@@ -3910,7 +3912,7 @@ class TradeMonitor:
         remaining    = max(total_qty - sold_qty, 0.0) if sold_qty > 0 else total_qty
         realized     = (fill_price - state.entry_price) * sold_qty if sold_qty > 0 else 0.0
         pnl_pct      = (fill_price - state.entry_price) / state.entry_price * 100
-        breakeven_sl = self._tp1_lock_sl(state)   # أسفل TP1 بقليل (لا يقل عن التعادل)
+        breakeven_sl = self._tp1_lock_sl(state, fill_price)   # أسفل TP1 بقليل (لا يقل عن التعادل)
         self.slots.update(state.symbol,
             partial1_done=True,
             remaining_qty=remaining,
