@@ -2796,6 +2796,10 @@ class StrategyEngine:
                         _cached_vol_ratio = 0.6  # حجم متوسط
                 except Exception:
                     pass
+                _safe_cap = float(os.environ.get("S3_SAFE_MAX_24H", "8"))
+                if is_safe and gain_24h > _safe_cap:
+                    _log(f"[S3🛡️] {symbol} SAFE 24H={gain_24h:.1f}% > {_safe_cap:.0f}% — مطاردة، تخطي")
+                    return None
                 if is_safe and gain_24h >= 3.0 and price_c > 0 and vol_usd >= 2_000_000 and _cached_vol_ratio >= 0.6:
                     _log(f"[S3🛡️] {symbol} SAFE 24H={gain_24h:.1f}% vol=${vol_usd/1e6:.1f}M — safe fast-track!")
                     return {"strategy": "S3", "rsi": 50, "gain_pct": gain_24h,
