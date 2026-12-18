@@ -3858,6 +3858,18 @@ class TradeMonitor:
             new_trail_sl = state.highest_price * (1 - trail_pct / 100)
             # لا يتجاوز الـ SL الأصلي للأسفل
             new_trail_sl = max(new_trail_sl, state.sl_price)
+            # ── قفل ربح تدريجي حسب القمة (قمة:ربح_مقفل %) — يمنع تحوّل ربح إلى خسارة ──
+            try:
+                _peak = (state.highest_price - state.entry_price) / state.entry_price * 100
+                for _pk, _lk in sorted(
+                        (tuple(float(x) for x in p.split(":")) for p in
+                         os.environ.get("PROFIT_LOCK_LADDER", "1.0:-0.8,1.5:0.1,2.5:1.0,3.5:2.0").split(",") if ":" in p),
+                        reverse=True):
+                    if _peak >= _pk:
+                        new_trail_sl = max(new_trail_sl, state.entry_price * (1 + _lk / 100))
+                        break
+            except Exception:
+                pass
         else:
             # ─── بعد TP1: trailing ضيق + SL لا ينزل تحت التعادل ───
             _tmin = float(os.environ.get("TRAIL_MIN_PCT", "1.5"))   # أقرب مسافة من القمة
