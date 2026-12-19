@@ -6116,6 +6116,17 @@ class Orchestrator:
                     _log(f"[QualityGate] 🚫 {symbol} S1 حجم ضعيف vol×{_vr1:.1f} < {_min1:.1f} — تخطي")
                     self._shadow(symbol, signal, "vol_s1")
                     return
+            if signal.get("strategy") == "S2" and not force_new_listing:
+                # إيقاف S2 (زخم) أثناء الخوف الشديد — 0 = تعطيل الإيقاف
+                try:
+                    _fg2 = int(self.fear_greed.value)
+                    _s2p = int(os.environ.get("S2_FEAR_PAUSE_MAX", "10"))
+                    if self.cfg.fear_greed_enabled and _s2p > 0 and 0 <= _fg2 <= _s2p:
+                        _log(f"[QualityGate] 😱 {symbol} S2 موقوف — الخوف الشديد {_fg2}/100 ≤ {_s2p}")
+                        self._shadow(symbol, signal, "fear_s2")
+                        return
+                except Exception:
+                    pass
             if signal.get("strategy") == "S3" and not force_new_listing:
                 # إيقاف مؤقت لصفقات S3 الجديدة عند الخوف الشديد (الصفقات المفتوحة لا تتأثر)
                 try:
@@ -6740,8 +6751,25 @@ class Orchestrator:
                                 _log(f"[SafeScan] {sym}: pct={pct:.2f}% vol=${vol_usd/1e6:.1f}M price={price_s:.6g}")
                                 # شروط مشددة: gain >= 1.5% + حجم >= $2M + سعر موجود
                                 # (قبل: 0.1% + $50K → كان يشتري WIF دائماً)
+                                _cap_s = float(os.environ.get("S3_SAFE_MAX_24H", "8"))
+                                if pct > _cap_s:
+                                    _log(f"[SafeScan] 🚫 {sym} 24H={pct:.1f}% > {_cap_s:.0f}% — مطاردة، تخطي")
+                                    continue
                                 if pct >= 1.5 and vol_usd >= 2_000_000 and price_s > 0:
                                     safe_candidates.append((sym, pct, price_s))
+                            # ── نفس بوابات S3: الخوف الشديد + هبوط BTC السريع ──
+                            try:
+                                _fg_s = int(self.fear_greed.value)
+                                _b1s = float(self.btc_filter.change_1h)
+                                if (self.cfg.fear_greed_enabled and self.cfg.s3_fear_pause_max > 0
+                                        and 0 <= _fg_s <= self.cfg.s3_fear_pause_max and safe_candidates):
+                                    _log(f"[SafeScan] 😱 الخوف الشديد {_fg_s}/100 — SAFE موقوف")
+                                    safe_candidates = []
+                                elif _b1s <= -float(os.environ.get("BTC_1H_DUMP_MAX", "1.5")) and safe_candidates:
+                                    _log(f"[SafeScan] 🩸 BTC 1H={_b1s:+.1f}% — SAFE موقوف")
+                                    safe_candidates = []
+                            except Exception:
+                                pass
                             safe_candidates.sort(key=lambda x: x[1], reverse=True)
                             if safe_candidates:
                                 _log(f"[SafeScan] ✅ {len(safe_candidates)} SAFE_COIN — أعلاها: {safe_candidates[0][0]} {safe_candidates[0][1]:.1f}%")
