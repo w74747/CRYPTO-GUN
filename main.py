@@ -246,6 +246,14 @@ class TradeDB:
         price0 DOUBLE PRECISION, p1h DOUBLE PRECISION, p4h DOUBLE PRECISION
     );
     ALTER TABLE trades ADD COLUMN IF NOT EXISTS remaining_qty DOUBLE PRECISION DEFAULT 0;
+    CREATE TABLE IF NOT EXISTS missed_movers (
+        symbol TEXT, day DATE,
+        first_seen TIMESTAMPTZ DEFAULT NOW(),
+        first_pct DOUBLE PRECISION, first_price DOUBLE PRECISION,
+        max_pct DOUBLE PRECISION, max_price DOUBLE PRECISION, max_at TIMESTAMPTZ,
+        vol DOUBLE PRECISION,
+        PRIMARY KEY (symbol, day)
+    );
     CREATE TABLE IF NOT EXISTS bot_cache (
         key     TEXT PRIMARY KEY,
         value   TEXT,
@@ -4745,6 +4753,44 @@ class TelegramCommandHandler:
                 _log(f"[TGCmd] /pnl error: {e}")
                 await self._send(session, chat_id, f"❌ خطأ: {e}")
 
+        elif cmd == "/missed":
+            try:
+                days = int(args[0]) if args else 1
+                hit = float(os.environ.get("MISSED_HIT_PCT", "10"))
+                rows = self.db.execute(
+                    "SELECT m.symbol, m.first_pct, m.first_price, m.max_pct, m.max_price, m.vol, "
+                    "(SELECT COUNT(*) FROM trades t WHERE t.symbol=m.symbol AND t.opened_at > m.first_seen - INTERVAL '36 hours' "
+                    " AND t.strategy NOT IN ('DUST','RESTORED')) AS traded, "
+                    "(SELECT reason FROM shadow_signals s WHERE s.symbol=m.symbol AND s.created_at > m.first_seen - INTERVAL '2 hours' "
+                    " GROUP BY reason ORDER BY COUNT(*) DESC LIMIT 1) AS why "
+                    "FROM missed_movers m WHERE m.day >= (NOW() AT TIME ZONE 'UTC')::date - %s::int "
+                    "AND m.max_pct >= %s ORDER BY m.max_pct DESC",
+                    (days - 1, hit), fetch=True) or []
+                rows = [dict(r) if not isinstance(r, dict) else r for r in rows]
+                if not rows:
+                    await self._send(session, chat_id, "لا بيانات بعد — التدقيق يحتاج وقتاً للتجميع.")
+                else:
+                    total = len(rows)
+                    traded = sum(1 for r in rows if int(r["traded"] or 0) > 0)
+                    early = [r for r in rows if float(r["first_pct"]) <= 5]
+                    late = [r for r in rows if float(r["first_pct"]) >= 8]
+                    lines = [f"🔍 <b>الفرص الفائتة — آخر {days} يوم</b>",
+                             f"عملات وصلت +{hit:.0f}%+ (حجم ≥ $5M): {total}",
+                             f"دخلناها: {traded} | رصدناها مبكراً (≤5%): {len(early)} | متأخر (≥8%): {len(late)}",
+                             "━━━━━━━━━━━━━━━━━━━━"]
+                    for r in rows[:12]:
+                        fp = float(r["first_price"] or 0); mp = float(r["max_price"] or 0)
+                        pot = (mp / fp - 1) * 100 if fp > 0 else 0
+                        tag = "✅ دخلنا" if int(r["traded"] or 0) > 0 else f"❌ {r['why'] or 'لم تُرصد كإشارة'}"
+                        lines.append(f"• {r['symbol'].split('/')[0]}: بدأ {float(r['first_pct']):.1f}% → قمة {float(r['max_pct']):.1f}% "
+                                     f"(بعد الرصد +{pot:.1f}%) | {tag}")
+                    lines.append("━━━━━━━━━━━━━━━━━━━━")
+                    lines.append("«بدأ» = أول مرة تجاوزت +3% بحجم كافٍ. «بعد الرصد» = الربح الممكن لو دخلنا حينها.")
+                    await self._send(session, chat_id, "\n".join(lines))
+            except Exception as e:
+                _log(f"[TGCmd] /missed error: {e}")
+                await self._send(session, chat_id, f"❌ خطأ: {e}")
+
         elif cmd == "/shadow":
             try:
                 rows = self.db.execute(
@@ -4888,6 +4934,7 @@ class TelegramCommandHandler:
                 "/strategies [أيام] — أداء كل استراتيجية\n"
                 "/analyze [أيام] — تحليل الرابحة مقابل الخاسرة\n"
                 "/shadow — هل كانت الإشارات المرفوضة رفضاً صحيحاً\n"
+                "/missed [أيام] — الفرص الفائتة: من ارتفع +10% وهل رصدناه مبكراً\n"
                 "/report — تقرير يومي فوري (أفضل 20 + مقارنة البوت)\n"
                 "/status — حالة هذا الشهر\n"
                 "/status N — إحصاءات آخر N يوم (مثال: /status 7)\n"
@@ -6532,6 +6579,48 @@ class Orchestrator:
             text += f"\n📊 الصفقات النشطة:\n{slots_info}"
         await self._send_tg(text)
 
+    async def _missed_audit_loop(self):
+        """تدقيق الفرص الفائتة: يسجّل أول مرة تجاوزت فيها عملة +3% (24h) وأعلى ارتفاع بعدها"""
+        if os.environ.get("MISSED_AUDIT", "1") != "1":
+            return
+        min_vol = float(os.environ.get("MISSED_MIN_VOL_USD", "5000000"))
+        first_min = float(os.environ.get("MISSED_FIRST_PCT", "3"))
+        loop = asyncio.get_event_loop()
+        skip = ("USDC", "FDUSD", "TUSD", "USDE", "DAI", "WBETH", "WBTC", "STETH", "BUSD", "USD1")
+        await asyncio.sleep(90)
+        _log(f"[Missed] 🔍 بدأ تدقيق الفرص الفائتة (حجم ≥ ${min_vol/1e6:.0f}M)")
+        while True:
+            try:
+                tk = await loop.run_in_executor(None, self.ex.safe_fetch_tickers) or {}
+                n = 0
+                for sym, t in tk.items():
+                    if not sym.endswith("/USDT"):
+                        continue
+                    base = sym.split("/")[0]
+                    if base in skip or base.endswith(("UP", "DOWN", "3L", "3S", "5L", "5S")):
+                        continue
+                    try:
+                        pct = float(t.get("percentage") or 0)
+                        vol = float(t.get("quoteVolume") or 0)
+                        px = float(t.get("last") or 0)
+                    except Exception:
+                        continue
+                    if pct < first_min or vol < min_vol or px <= 0:
+                        continue
+                    self.db.execute(
+                        "INSERT INTO missed_movers (symbol, day, first_pct, first_price, max_pct, max_price, max_at, vol) "
+                        "VALUES (%s, (NOW() AT TIME ZONE 'UTC')::date, %s, %s, %s, %s, NOW(), %s) "
+                        "ON CONFLICT (symbol, day) DO UPDATE SET "
+                        "max_pct = GREATEST(missed_movers.max_pct, EXCLUDED.max_pct), "
+                        "max_price = CASE WHEN EXCLUDED.max_pct > missed_movers.max_pct THEN EXCLUDED.max_price ELSE missed_movers.max_price END, "
+                        "max_at = CASE WHEN EXCLUDED.max_pct > missed_movers.max_pct THEN NOW() ELSE missed_movers.max_at END, "
+                        "vol = GREATEST(missed_movers.vol, EXCLUDED.vol)",
+                        (sym, pct, px, pct, px, vol))
+                    n += 1
+            except Exception as e:
+                _log(f"[Missed] ⚠️ {e}")
+            await asyncio.sleep(180)
+
     async def _s7_loop(self):
         """S7 — كاشف الانفجار المبكر: لقطة أسعار كل دقيقة، مستقل عن حلقة الفحص الرئيسية"""
         if os.environ.get("S7_ENABLED", "1") != "1":
@@ -7070,6 +7159,7 @@ class Orchestrator:
             daily_report_task = asyncio.create_task(self.tg_cmd.daily_report_task(tg_session))
             pos_review_task   = asyncio.create_task(self.tg_cmd.open_positions_review_task(tg_session))
             s7_task           = asyncio.create_task(self._s7_loop())
+            missed_task       = asyncio.create_task(self._missed_audit_loop())
             # أعطِ الـ tasks فرصة للبدء قبل scan_loop
             await asyncio.sleep(2)
             _log("[Run] ✅ كل المهام بدأت — بدء scan_loop")
@@ -7084,6 +7174,7 @@ class Orchestrator:
                 daily_report_task.cancel()
                 pos_review_task.cancel()
                 s7_task.cancel()
+                missed_task.cancel()
 
 
 # ══════════════════════════════════════════════════════════════
