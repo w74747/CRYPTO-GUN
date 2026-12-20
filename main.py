@@ -410,7 +410,7 @@ class TradeDB:
     def update_targets(self, trade_id: int, sl_price: float, tp1_price: float):
         """تحديث أهداف SL/TP1 للصفقة (مراجعة AutoHeal)"""
         self.execute(
-            "UPDATE trades SET sl_price=%s, tp1_price=%s WHERE id=%s",
+            "UPDATE trades SET sl_price=GREATEST(COALESCE(sl_price,0), %s), tp1_price=%s WHERE id=%s",
             (float(sl_price), float(tp1_price), trade_id)
         )
 
@@ -669,6 +669,14 @@ class SlotManager:
         s = self._slots.get(symbol)
         if s:
             for k, v in kw.items():
+                # الوقف لا ينزل أبداً على صفقة قائمة (SL_MONOTONIC=0 للتعطيل)
+                if k in ("sl_price", "trailing_sl") and os.environ.get("SL_MONOTONIC", "1") == "1":
+                    try:
+                        cur = float(getattr(s, k, 0) or 0)
+                        if cur > 0 and float(v) < cur:
+                            continue
+                    except Exception:
+                        pass
                 setattr(s, k, v)
 
 
@@ -4156,7 +4164,7 @@ class TradeMonitor:
                                 if entry > 0 and cur_price > 0:
                                     sl_pct  = abs(sl - entry) / entry if entry > 0 else 0
                                     tp1_pct = abs(tp1 - entry) / entry if entry > 0 else 0
-                                    if (sl <= 0 or tp1 <= 0) or (not bool(t.get('partial1_done', False)) and (sl_pct < 0.001 or tp1_pct < 0.001 or sl >= entry or tp1 <= entry)):
+                                    if (sl <= 0 or tp1 <= 0) or (not bool(t.get('partial1_done', False)) and (sl_pct < 0.001 or tp1_pct < 0.001 or sl >= price or tp1 <= entry)):
                                         # SL/TP مكسورة → أعد الحساب من السعر الحالي
                                         sl  = cur_price * 0.97
                                         tp1 = cur_price * 1.03
@@ -4280,7 +4288,7 @@ class AutoHeal:
                 if entry > 0 and price > 0:
                     sl_pct  = abs(sl - entry) / entry if entry > 0 else 0
                     tp1_pct = abs(tp1 - entry) / entry if entry > 0 else 0
-                    if (sl <= 0 or tp1 <= 0) or (not bool(t.get('partial1_done', False)) and (sl_pct < 0.001 or tp1_pct < 0.001 or sl >= entry or tp1 <= entry)):
+                    if (sl <= 0 or tp1 <= 0) or (not bool(t.get('partial1_done', False)) and (sl_pct < 0.001 or tp1_pct < 0.001 or sl >= price or tp1 <= entry)):
                         old_sl, old_tp1 = sl, tp1
                         sl  = price * (1 - self.cfg.s1_sl_pct / 100)
                         tp1 = price * (1 + self.cfg.s1_tp1_pct / 100)
