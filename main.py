@@ -6629,6 +6629,57 @@ class Orchestrator:
                 _log(f"[Missed] ⚠️ {e}")
             await asyncio.sleep(180)
 
+    async def _daily_summary_loop(self):
+        """ملخص يومي (07:55 مسقط = 03:55 UTC): يُسجَّل في السجل وbot_cache لتقرأه المراجعة المجدولة"""
+        import json as _json
+        from datetime import datetime, timedelta, timezone
+        loop = asyncio.get_event_loop()
+        while True:
+            try:
+                now = datetime.now(timezone.utc)
+                nxt = now.replace(hour=3, minute=55, second=0, microsecond=0)
+                if nxt <= now:
+                    nxt += timedelta(days=1)
+                await asyncio.sleep((nxt - now).total_seconds())
+                rows = self.db.execute(
+                    "SELECT strategy, COALESCE(exit_type,'') AS ex, net_pnl_usd AS p FROM trades "
+                    "WHERE closed_at > NOW() - INTERVAL '24 hours' AND net_pnl_usd IS NOT NULL "
+                    "AND strategy NOT IN ('DUST','RESTORED') AND COALESCE(exit_type,'') NOT LIKE 'dust%%' "
+                    "AND COALESCE(exit_type,'') NOT IN ('heal_dust','dead_coin_autoheal','reconcile_ghost')",
+                    fetch=True) or []
+                rows = [dict(r) if not isinstance(r, dict) else r for r in rows]
+                by_s: dict = {}
+                by_e: dict = {}
+                for r in rows:
+                    p = float(r["p"] or 0)
+                    a = by_s.setdefault(r["strategy"], [0, 0, 0.0]); a[0] += 1; a[1] += 1 if p > 0 else 0; a[2] += p
+                    b = by_e.setdefault(r["ex"] or "?", [0, 0.0]); b[0] += 1; b[1] += p
+                sh = self.db.execute(
+                    "SELECT reason, COUNT(*) AS n FROM shadow_signals WHERE created_at > NOW() - INTERVAL '24 hours' "
+                    "GROUP BY reason ORDER BY n DESC LIMIT 8", fetch=True) or []
+                openn = self.db.execute("SELECT COUNT(*) AS c FROM trades WHERE closed_at IS NULL "
+                                        "AND strategy NOT IN ('DUST','RESTORED')", fetch=True) or []
+                total = sum(float(r["p"] or 0) for r in rows)
+                wins = sum(1 for r in rows if float(r["p"] or 0) > 0)
+                summ = {
+                    "day": (datetime.now(timezone.utc) + timedelta(hours=4)).strftime("%Y-%m-%d"),
+                    "trades": len(rows), "wins": wins, "net_usd": round(total, 2),
+                    "by_strategy": {k: {"n": v[0], "wins": v[1], "net": round(v[2], 2)} for k, v in by_s.items()},
+                    "by_exit": {k: {"n": v[0], "net": round(v[1], 2)} for k, v in by_e.items()},
+                    "rejected_top": {r["reason"]: int(r["n"]) for r in (dict(x) if not isinstance(x, dict) else x for x in sh)},
+                    "open_now": int((dict(openn[0]) if openn and not isinstance(openn[0], dict) else (openn[0] if openn else {"c": 0}))["c"]),
+                    "fear_greed": getattr(self.fear_greed, "value", None),
+                }
+                txt = _json.dumps(summ, ensure_ascii=False)
+                _log(f"[DailySummary] {txt}")
+                self.db.execute(
+                    "INSERT INTO bot_cache (key, value, updated) VALUES (%s, %s, NOW()) "
+                    "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated=NOW()",
+                    (f"daily_summary:{summ['day']}", txt))
+            except Exception as e:
+                _log(f"[DailySummary] ⚠️ {e}")
+                await asyncio.sleep(300)
+
     async def _s7_loop(self):
         """S7 — كاشف الانفجار المبكر: لقطة أسعار كل دقيقة، مستقل عن حلقة الفحص الرئيسية"""
         if os.environ.get("S7_ENABLED", "1") != "1":
@@ -7168,6 +7219,7 @@ class Orchestrator:
             pos_review_task   = asyncio.create_task(self.tg_cmd.open_positions_review_task(tg_session))
             s7_task           = asyncio.create_task(self._s7_loop())
             missed_task       = asyncio.create_task(self._missed_audit_loop())
+            summary_task      = asyncio.create_task(self._daily_summary_loop())
             # أعطِ الـ tasks فرصة للبدء قبل scan_loop
             await asyncio.sleep(2)
             _log("[Run] ✅ كل المهام بدأت — بدء scan_loop")
@@ -7183,6 +7235,7 @@ class Orchestrator:
                 pos_review_task.cancel()
                 s7_task.cancel()
                 missed_task.cancel()
+                summary_task.cancel()
 
 
 # ══════════════════════════════════════════════════════════════
